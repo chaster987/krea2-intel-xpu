@@ -1,0 +1,42 @@
+{
+  "device": "xpu",
+  "sycl_ext": true,
+  "real_vae": {
+    "file": "D:\\krea2-xpu-cache\\models\\qwen_image_vae.safetensors",
+    "load_ms": 625.5,
+    "resolutions": {
+      "512x512": {
+        "decode_ms": 130.8,
+        "peak_gpu_gb": 0.36
+      },
+      "1024x1024": {
+        "decode_ms": 560.4,
+        "peak_gpu_gb": 1.28
+      }
+    }
+  },
+  "real_block0": {
+    "file": "D:\\krea2-xpu-cache\\models\\krea2_block0_real.safetensors",
+    "mmap_load_ms": 543.7,
+    "mmap_load_gb_s": 0.8,
+    "pinned_load_ms": 171.4,
+    "pinned_load_gb_s": 2.53,
+    "load_speedup": 3.17,
+    "pagefile_before_mb": 30,
+    "pagefile_after_mb": 30,
+    "full_block_cos_sim": 0.999896,
+    "full_block_rel_l2": 0.01446,
+    "timings": {
+      "512x512": {
+        "blk_ms": 13.75,
+        "est_28blk_ms": 385.0,
+        "peak_gpu_gb": 0.98
+      },
+      "1024x1024": {
+        "blk_ms": 96.65,
+        "est_28blk_ms": 2706.1,
+        "peak_gpu_gb": 1.58
+      }
+    }
+  }
+}

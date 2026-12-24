@@ -1,0 +1,26 @@
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+.cache/
+krea2_cache/
+
+# Compiled native binaries (attach prebuilt wheels/.pyd to GitHub Releases instead)
+*.pyd
+*.so
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+
+# Local archives, resumable downloads, and session handoff notes
+*.zip
+*.part
+*.state.json
+HANDOFF.md

@@ -1,0 +1,886 @@
+{
+  "metadata": {
+    "hardware": "Intel(R) Arc(TM) B390 GPU (Panther Lake-H Xe3, intel_gpu_ptl_h, 12 Xe3 cores / 96 EUs, 2500 MHz, 25.36 GB unified memory)",
+    "os": "Windows 11 x86_64",
+    "oneapi_compiler": "Intel(R) oneAPI DPC++/C++ Compiler 2026.1.0 (2026.1.0.20260617)",
+    "onednn_version": "oneDNN v3.11.2 (commit e1f4a614a0b27b8f0b5d7deadd56fc9b6864bbeb)",
+    "ocloc_version": "32.0.101.8857 (26.24)",
+    "python_env": "D:\\krea2-xpu-env (Python 3.11.9)",
+    "torch_version": "2.16.0+xpu",
+    "triton_version": "3.9.1",
+    "level_zero_driver": "1.17.39894+6",
+    "cache_root": "D:\\krea2-xpu-cache",
+    "synthetic_tensors_only": true
+  },
+  "device_properties": {
+    "sycl_level_zero": {
+      "name": "Intel(R) Arc(TM) B390 GPU",
+      "driver_version": "1.17.39894+6",
+      "max_compute_units": 96,
+      "max_clock_mhz": 2500,
+      "global_mem_bytes": 27230093312,
+      "local_mem_bytes": 131072,
+      "max_work_group_size": 1024,
+      "sub_group_sizes": [
+        16,
+        32
+      ]
+    },
+    "pytorch_xpu": {
+      "repr": "_XpuDeviceProperties(name='Intel(R) Arc(TM) B390 GPU', platform_name='Intel(R) oneAPI Unified Runtime over Level-Zero V2', type='gpu', device_id=0xB080, uuid=868080b0-0400-0000-0002-000000000000, driver_version='1.17.39894+6', total_memory=25968MB, local_mem_size=128KB, last_level_cache_size=16384KB, max_compute_units=96, memory_clock_rate=0MHz, memory_bus_width=64-bit, gpu_eu_count=96, gpu_subslice_count=12, max_work_group_size=1024, max_num_sub_groups=64, sub_group_sizes=[16 32], has_fp16=1, has_fp64=1, has_atomic64=1, is_integrated_gpu=1)",
+      "architecture": 32212255744,
+      "device_id": 45184,
+      "driver_version": "1.17.39894+6",
+      "gpu_eu_count": 96,
+      "gpu_subslice_count": 12,
+      "has_atomic64": true,
+      "has_bfloat16_conversions": false,
+      "has_fp16": true,
+      "has_fp64": true,
+      "has_subgroup_2d_block_io": false,
+      "has_subgroup_matrix_multiply_accumulate": false,
+      "has_subgroup_matrix_multiply_accumulate_tf32": false,
+      "is_integrated_gpu": true,
+      "last_level_cache_size": 16777216,
+      "local_mem_size": 131072,
+      "max_compute_units": 96,
+      "max_num_sub_groups": 64,
+      "max_work_group_size": 1024,
+      "memory_bus_width": 64,
+      "memory_clock_rate": 0,
+      "name": "Intel(R) Arc(TM) B390 GPU",
+      "platform_name": "Intel(R) oneAPI Unified Runtime over Level-Zero V2",
+      "sub_group_sizes": [
+        16,
+        32
+      ],
+      "total_memory": 27230093312,
+      "type": "gpu",
+      "vendor": "Intel(R) Corporation",
+      "version": "30.0.4"
+    }
+  },
+  "sycl_compilation_and_parity": {
+    "portable_spir64_jit": {
+      "command": "icpx -fsycl -O3 -std=c++17 sycl/w8a8_convrot_xpu.cpp",
+      "compiled_cleanly": true,
+      "passed": true,
+      "cold_run_ms": 532.803,
+      "max_int8_diff": 0,
+      "max_out_diff": 1.14441e-05,
+      "max_swiglu_int8_diff": 0
+    },
+    "xe3_ptl_h_aot": {
+      "command": "icpx -fsycl -O3 -std=c++17 -fsycl-targets=spir64_gen -Xs \"-device ptl-h\" sycl/w8a8_convrot_xpu.cpp",
+      "compiled_cleanly": true,
+      "passed": true,
+      "cold_run_ms": 4.4717,
+      "max_int8_diff": 0,
+      "max_out_diff": 1.14441e-05,
+      "max_swiglu_int8_diff": 0
+    },
+    "onednn_current_source_status": {
+      "compiled_cleanly": true,
+      "passed": false,
+      "error": "onednn_verbose,v1,primitive,create:check,matmul,unsupported scales configuration,src\\common\\matmul.cpp:130",
+      "root_cause": "oneDNN v3.11.2 rejects attr.set_scales_mask(DNNL_ARG_SRC, 1 << 0) on GPU matmul."
+    },
+    "onednn_fused_binary_mul_workaround": {
+      "ok": true,
+      "max_int8_diff": 0,
+      "max_out_diff": 1.525879e-05,
+      "max_swiglu_int8_diff": 0,
+      "impl": "jit:gemm:any",
+      "note": "oneDNN v3.11.2 rejects DNNL_ARG_SRC mask=1<<0 (src/common/matmul.cpp:130); verified workaround uses DNNL_ARG_WEIGHTS mask=1<<1 + binary_mul({M,1}) x_scale + binary_add({1,N}) bias + binary_add({M,N}) residual."
+    }
+  },
+  "sycl_onednn_benchmarks": {
+    "sycl_rht256_quant": [
+      {
+        "name": "rht256_quant_M1024_K6144",
+        "M": 1024,
+        "K": 6144,
+        "swiglu": false,
+        "median_ms": 0.3976,
+        "mean_ms": 0.447,
+        "min_ms": 0.3809,
+        "gb_per_s": 79.1282
+      },
+      {
+        "name": "rht256_quant_M1024_K16384",
+        "M": 1024,
+        "K": 16384,
+        "swiglu": false,
+        "median_ms": 1.1628,
+        "mean_ms": 1.2891,
+        "min_ms": 1.1107,
+        "gb_per_s": 72.145
+      },
+      {
+        "name": "swiglu_rht256_quant_M1024_K16384",
+        "M": 1024,
+        "K": 16384,
+        "swiglu": true,
+        "median_ms": 2.5163,
+        "mean_ms": 2.6172,
+        "min_ms": 2.4085,
+        "gb_per_s": 60.0084
+      }
+    ],
+    "onednn_gemm_shapes": [
+      {
+        "name": "attn_q_or_out_6144x6144",
+        "M": 1024,
+        "K": 6144,
+        "N": 6144,
+        "onednn_s8_s32_raw_tn_ba": {
+          "ok": true,
+          "median_ms": 0.8683,
+          "mean_ms": 0.8802,
+          "min_ms": 0.8243,
+          "tops_or_tflops": 89.0354,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_s32_raw_nn_ab": {
+          "ok": true,
+          "median_ms": 0.8701,
+          "mean_ms": 0.891,
+          "min_ms": 0.816,
+          "tops_or_tflops": 88.8512,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_f32_fused_tn_ba": {
+          "ok": true,
+          "median_ms": 0.8871,
+          "mean_ms": 0.9047,
+          "min_ms": 0.8332,
+          "tops_or_tflops": 87.1485,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_bf16_fused_tn_ba": {
+          "ok": true,
+          "median_ms": 0.8683,
+          "mean_ms": 0.856,
+          "min_ms": 0.784,
+          "tops_or_tflops": 89.0354,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_bf16_fused_nn_ab": {
+          "ok": true,
+          "median_ms": 0.8074,
+          "mean_ms": 0.8291,
+          "min_ms": 0.7589,
+          "tops_or_tflops": 95.7511,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_bf16_tn_ba": {
+          "ok": true,
+          "median_ms": 1.9593,
+          "mean_ms": 1.9894,
+          "min_ms": 1.7106,
+          "tops_or_tflops": 39.4577,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_f16_tn_ba": {
+          "ok": true,
+          "median_ms": 1.9757,
+          "mean_ms": 1.9604,
+          "min_ms": 1.73,
+          "tops_or_tflops": 39.1301,
+          "impl": "jit:gemm:any"
+        }
+      },
+      {
+        "name": "attn_kv_1536x6144",
+        "M": 1024,
+        "K": 6144,
+        "N": 1536,
+        "onednn_s8_s32_raw_tn_ba": {
+          "ok": true,
+          "median_ms": 0.2914,
+          "mean_ms": 0.305,
+          "min_ms": 0.2738,
+          "tops_or_tflops": 66.3259,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_s32_raw_nn_ab": {
+          "ok": true,
+          "median_ms": 0.2701,
+          "mean_ms": 0.278,
+          "min_ms": 0.2639,
+          "tops_or_tflops": 71.5563,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_f32_fused_tn_ba": {
+          "ok": true,
+          "median_ms": 0.3075,
+          "mean_ms": 0.3354,
+          "min_ms": 0.2757,
+          "tops_or_tflops": 62.8532,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_bf16_fused_tn_ba": {
+          "ok": true,
+          "median_ms": 0.2718,
+          "mean_ms": 0.287,
+          "min_ms": 0.2539,
+          "tops_or_tflops": 71.1087,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_bf16_fused_nn_ab": {
+          "ok": true,
+          "median_ms": 0.25,
+          "mean_ms": 0.2602,
+          "min_ms": 0.2393,
+          "tops_or_tflops": 77.3094,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_bf16_tn_ba": {
+          "ok": true,
+          "median_ms": 0.5611,
+          "mean_ms": 0.5829,
+          "min_ms": 0.5069,
+          "tops_or_tflops": 34.4455,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_f16_tn_ba": {
+          "ok": true,
+          "median_ms": 0.5527,
+          "mean_ms": 0.5648,
+          "min_ms": 0.4975,
+          "tops_or_tflops": 34.969,
+          "impl": "jit:gemm:any"
+        }
+      },
+      {
+        "name": "mlp_gate_up_16384x6144",
+        "M": 1024,
+        "K": 6144,
+        "N": 16384,
+        "onednn_s8_s32_raw_tn_ba": {
+          "ok": true,
+          "median_ms": 2.176,
+          "mean_ms": 2.191,
+          "min_ms": 2.0467,
+          "tops_or_tflops": 94.7419,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_s32_raw_nn_ab": {
+          "ok": true,
+          "median_ms": 2.3338,
+          "mean_ms": 2.3487,
+          "min_ms": 2.2482,
+          "tops_or_tflops": 88.3359,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_f32_fused_tn_ba": {
+          "ok": true,
+          "median_ms": 2.2097,
+          "mean_ms": 2.2684,
+          "min_ms": 2.1411,
+          "tops_or_tflops": 93.297,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_bf16_fused_tn_ba": {
+          "ok": true,
+          "median_ms": 2.0872,
+          "mean_ms": 2.0882,
+          "min_ms": 1.9581,
+          "tops_or_tflops": 98.7727,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_bf16_fused_nn_ab": {
+          "ok": true,
+          "median_ms": 2.1585,
+          "mean_ms": 2.1469,
+          "min_ms": 1.9702,
+          "tops_or_tflops": 95.51,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_bf16_tn_ba": {
+          "ok": true,
+          "median_ms": 5.3014,
+          "mean_ms": 5.2745,
+          "min_ms": 4.5818,
+          "tops_or_tflops": 38.8875,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_f16_tn_ba": {
+          "ok": true,
+          "median_ms": 5.3481,
+          "mean_ms": 5.3473,
+          "min_ms": 4.9042,
+          "tops_or_tflops": 38.548,
+          "impl": "jit:gemm:any"
+        }
+      },
+      {
+        "name": "mlp_down_6144x16384",
+        "M": 1024,
+        "K": 16384,
+        "N": 6144,
+        "onednn_s8_s32_raw_tn_ba": {
+          "ok": true,
+          "median_ms": 3.9243,
+          "mean_ms": 3.8962,
+          "min_ms": 3.6183,
+          "tops_or_tflops": 52.5338,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_s32_raw_nn_ab": {
+          "ok": true,
+          "median_ms": 2.8385,
+          "mean_ms": 2.8474,
+          "min_ms": 2.6649,
+          "tops_or_tflops": 72.6294,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_f32_fused_tn_ba": {
+          "ok": true,
+          "median_ms": 3.9378,
+          "mean_ms": 3.9369,
+          "min_ms": 3.7593,
+          "tops_or_tflops": 52.3537,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_bf16_fused_tn_ba": {
+          "ok": true,
+          "median_ms": 3.8436,
+          "mean_ms": 3.8464,
+          "min_ms": 3.7148,
+          "tops_or_tflops": 53.6368,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_s8_bf16_fused_nn_ab": {
+          "ok": true,
+          "median_ms": 2.8696,
+          "mean_ms": 2.8619,
+          "min_ms": 2.7111,
+          "tops_or_tflops": 71.8422,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_bf16_tn_ba": {
+          "ok": true,
+          "median_ms": 7.1866,
+          "mean_ms": 7.2151,
+          "min_ms": 7.0332,
+          "tops_or_tflops": 28.6865,
+          "impl": "jit:gemm:any"
+        },
+        "onednn_f16_tn_ba": {
+          "ok": true,
+          "median_ms": 7.5559,
+          "mean_ms": 7.5731,
+          "min_ms": 7.2507,
+          "tops_or_tflops": 27.2844,
+          "impl": "jit:gemm:any"
+        }
+      }
+    ]
+  },
+  "pytorch_xpu_benchmarks": {
+    "torch_gemm_shapes": [
+      {
+        "name": "attn_q_or_out_6144x6144",
+        "M": 1024,
+        "K": 6144,
+        "N": 6144,
+        "tn_vs_nn_max_diff": 0,
+        "int_mm_tn": {
+          "median_ms": 1.0143,
+          "mean_ms": 1.0469,
+          "min_ms": 0.9148,
+          "tops_or_tflops": 76.219,
+          "ok": true
+        },
+        "int_mm_nn": {
+          "median_ms": 0.9842,
+          "mean_ms": 1.034,
+          "min_ms": 0.9021,
+          "tops_or_tflops": 78.551,
+          "ok": true
+        },
+        "mm_bf16_tn": {
+          "median_ms": 2.0382,
+          "mean_ms": 2.043,
+          "min_ms": 1.8003,
+          "tops_or_tflops": 37.93,
+          "ok": true
+        },
+        "mm_f16_tn": {
+          "median_ms": 1.952,
+          "mean_ms": 1.9525,
+          "min_ms": 1.7286,
+          "tops_or_tflops": 39.605,
+          "ok": true
+        }
+      },
+      {
+        "name": "attn_kv_1536x6144",
+        "M": 1024,
+        "K": 6144,
+        "N": 1536,
+        "tn_vs_nn_max_diff": 0,
+        "int_mm_tn": {
+          "median_ms": 0.3798,
+          "mean_ms": 0.4183,
+          "min_ms": 0.3582,
+          "tops_or_tflops": 50.888,
+          "ok": true
+        },
+        "int_mm_nn": {
+          "median_ms": 0.3504,
+          "mean_ms": 0.3698,
+          "min_ms": 0.3366,
+          "tops_or_tflops": 55.158,
+          "ok": true
+        },
+        "mm_bf16_tn": {
+          "median_ms": 0.6045,
+          "mean_ms": 0.618,
+          "min_ms": 0.5559,
+          "tops_or_tflops": 31.972,
+          "ok": true
+        },
+        "mm_f16_tn": {
+          "median_ms": 0.6031,
+          "mean_ms": 0.6251,
+          "min_ms": 0.5388,
+          "tops_or_tflops": 32.047,
+          "ok": true
+        }
+      },
+      {
+        "name": "mlp_gate_up_16384x6144",
+        "M": 1024,
+        "K": 6144,
+        "N": 16384,
+        "tn_vs_nn_max_diff": 0,
+        "int_mm_tn": {
+          "median_ms": 2.286,
+          "mean_ms": 2.3201,
+          "min_ms": 2.1046,
+          "tops_or_tflops": 90.183,
+          "ok": true
+        },
+        "int_mm_nn": {
+          "median_ms": 2.5666,
+          "mean_ms": 2.5595,
+          "min_ms": 2.2809,
+          "tops_or_tflops": 80.324,
+          "ok": true
+        },
+        "mm_bf16_tn": {
+          "median_ms": 5.0101,
+          "mean_ms": 5.0275,
+          "min_ms": 4.7778,
+          "tops_or_tflops": 41.149,
+          "ok": true
+        },
+        "mm_f16_tn": {
+          "median_ms": 4.9397,
+          "mean_ms": 4.9885,
+          "min_ms": 4.6158,
+          "tops_or_tflops": 41.735,
+          "ok": true
+        }
+      },
+      {
+        "name": "mlp_down_6144x16384",
+        "M": 1024,
+        "K": 16384,
+        "N": 6144,
+        "tn_vs_nn_max_diff": 0,
+        "int_mm_tn": {
+          "median_ms": 3.9734,
+          "mean_ms": 3.9469,
+          "min_ms": 3.4977,
+          "tops_or_tflops": 51.885,
+          "ok": true
+        },
+        "int_mm_nn": {
+          "median_ms": 3.1097,
+          "mean_ms": 3.1133,
+          "min_ms": 2.8822,
+          "tops_or_tflops": 66.295,
+          "ok": true
+        },
+        "mm_bf16_tn": {
+          "median_ms": 7.7596,
+          "mean_ms": 7.7702,
+          "min_ms": 7.6242,
+          "tops_or_tflops": 26.568,
+          "ok": true
+        },
+        "mm_f16_tn": {
+          "median_ms": 7.5271,
+          "mean_ms": 7.5639,
+          "min_ms": 7.1691,
+          "tops_or_tflops": 27.389,
+          "ok": true
+        }
+      }
+    ],
+    "triton_kernels": {
+      "rht256_quant_eager_M1024_K6144": {
+        "median_ms": 18.2786,
+        "mean_ms": 18.2093,
+        "min_ms": 17.2337,
+        "gb_per_s": 1.03,
+        "ok": true
+      },
+      "rht256_quant_triton_fp16dot_M1024_K6144": {
+        "median_ms": 0.5204,
+        "mean_ms": 0.5987,
+        "min_ms": 0.455,
+        "gb_per_s": 36.28,
+        "max_int8_diff": 1,
+        "max_scale_rel_err": 0.000247,
+        "int8_cosine_sim": 0.999996,
+        "ok": true
+      },
+      "rht256_quant_triton_fp32dot_M1024_K6144": {
+        "median_ms": 0.84,
+        "mean_ms": 0.8801,
+        "min_ms": 0.7137,
+        "gb_per_s": 22.47,
+        "max_int8_diff": 1,
+        "max_scale_rel_err": 0.000247,
+        "int8_cosine_sim": 0.999997,
+        "ok": true
+      },
+      "rht256_quant_eager_M1024_K16384": {
+        "median_ms": 51.4534,
+        "mean_ms": 51.43,
+        "min_ms": 50.0608,
+        "gb_per_s": 0.98,
+        "ok": true
+      },
+      "rht256_quant_triton_fp16dot_M1024_K16384": {
+        "median_ms": 1.347,
+        "mean_ms": 1.3417,
+        "min_ms": 1.109,
+        "gb_per_s": 37.37,
+        "max_int8_diff": 1,
+        "max_scale_rel_err": 0.000266,
+        "int8_cosine_sim": 0.999996,
+        "ok": true
+      },
+      "rht256_quant_triton_fp32dot_M1024_K16384": {
+        "median_ms": 2.0171,
+        "mean_ms": 2.0673,
+        "min_ms": 1.6875,
+        "gb_per_s": 24.95,
+        "max_int8_diff": 1,
+        "max_scale_rel_err": 0.000266,
+        "int8_cosine_sim": 0.999997,
+        "ok": true
+      },
+      "swiglu_rht256_eager_M1024_K16384": {
+        "median_ms": 53.9511,
+        "mean_ms": 54.0121,
+        "min_ms": 52.9362,
+        "gb_per_s": 1.55,
+        "ok": true
+      },
+      "swiglu_rht256_triton_fp16dot_M1024_K16384": {
+        "median_ms": 1.6029,
+        "mean_ms": 1.6143,
+        "min_ms": 1.3876,
+        "gb_per_s": 52.34,
+        "max_int8_diff": 1,
+        "int8_cosine_sim": 0.999995,
+        "ok": true
+      },
+      "swiglu_rht256_triton_fp32dot_M1024_K16384": {
+        "median_ms": 2.3459,
+        "mean_ms": 2.4564,
+        "min_ms": 2.0758,
+        "gb_per_s": 35.76,
+        "max_int8_diff": 1,
+        "int8_cosine_sim": 0.999996,
+        "ok": true
+      },
+      "rmsnorm_adaln_rht256_eager_M1024_K6144": {
+        "median_ms": 21.1498,
+        "mean_ms": 21.058,
+        "min_ms": 20.3204,
+        "gb_per_s": 0.89,
+        "ok": true
+      },
+      "rmsnorm_adaln_rht256_triton_M1024_K6144": {
+        "median_ms": 0.5294,
+        "mean_ms": 0.569,
+        "min_ms": 0.5185,
+        "gb_per_s": 35.72,
+        "max_int8_diff": 1,
+        "int8_cosine_sim": 0.999996,
+        "ok": true
+      },
+      "int32_epilogue_eager_M1024_N6144": {
+        "median_ms": 2.3718,
+        "mean_ms": 2.4199,
+        "min_ms": 2.108,
+        "gb_per_s": 21.22,
+        "ok": true
+      },
+      "int32_epilogue_triton_M1024_N6144": {
+        "median_ms": 0.6535,
+        "mean_ms": 0.7068,
+        "min_ms": 0.5715,
+        "gb_per_s": 77.02,
+        "cosine_sim": 0.999995,
+        "max_abs_diff": 0.375,
+        "ok": true
+      },
+      "int32_epilogue_eager_M1024_N16384": {
+        "median_ms": 6.4031,
+        "mean_ms": 6.4802,
+        "min_ms": 5.777,
+        "gb_per_s": 20.96,
+        "ok": true
+      },
+      "int32_epilogue_triton_M1024_N16384": {
+        "median_ms": 1.3725,
+        "mean_ms": 1.534,
+        "min_ms": 1.2772,
+        "gb_per_s": 97.79,
+        "cosine_sim": 0.999995,
+        "max_abs_diff": 0.375,
+        "ok": true
+      }
+    },
+    "end_to_end_linear": [
+      {
+        "name": "attn_q_or_out_6144x6144",
+        "M": 1024,
+        "K": 6144,
+        "N": 6144,
+        "bf16_linear": {
+          "median_ms": 2.0844,
+          "mean_ms": 2.0864,
+          "min_ms": 1.8372,
+          "ok": true,
+          "effective_tflops": 37.09
+        },
+        "w8a8_triton_tn_uncached": {
+          "median_ms": 1.7789,
+          "mean_ms": 1.7853,
+          "min_ms": 1.5326,
+          "effective_tops": 43.459,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_triton_tn_act_cached": {
+          "median_ms": 1.4976,
+          "mean_ms": 1.4955,
+          "min_ms": 1.3145,
+          "effective_tops": 51.622,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_triton_nn_uncached": {
+          "median_ms": 1.8333,
+          "mean_ms": 1.8438,
+          "min_ms": 1.5587,
+          "effective_tops": 42.17,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_eager_tn_uncached": {
+          "median_ms": 20.9184,
+          "mean_ms": 20.9064,
+          "min_ms": 20.3131,
+          "effective_tops": 3.696,
+          "cosine_sim_vs_ref": 1.0,
+          "ok": true
+        }
+      },
+      {
+        "name": "attn_kv_1536x6144",
+        "M": 1024,
+        "K": 6144,
+        "N": 1536,
+        "bf16_linear": {
+          "median_ms": 0.7264,
+          "mean_ms": 0.7239,
+          "min_ms": 0.5882,
+          "ok": true,
+          "effective_tflops": 26.607
+        },
+        "w8a8_triton_tn_uncached": {
+          "median_ms": 0.9278,
+          "mean_ms": 1.0132,
+          "min_ms": 0.8107,
+          "effective_tops": 20.831,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_triton_tn_act_cached": {
+          "median_ms": 0.5571,
+          "mean_ms": 0.5942,
+          "min_ms": 0.5305,
+          "effective_tops": 34.693,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_triton_nn_uncached": {
+          "median_ms": 1.2997,
+          "mean_ms": 1.3152,
+          "min_ms": 0.9273,
+          "effective_tops": 14.871,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_eager_tn_uncached": {
+          "median_ms": 18.772,
+          "mean_ms": 18.7802,
+          "min_ms": 17.7808,
+          "effective_tops": 1.03,
+          "cosine_sim_vs_ref": 1.0,
+          "ok": true
+        }
+      },
+      {
+        "name": "mlp_gate_up_16384x6144",
+        "M": 1024,
+        "K": 6144,
+        "N": 16384,
+        "bf16_linear": {
+          "median_ms": 5.3269,
+          "mean_ms": 5.2989,
+          "min_ms": 4.8905,
+          "ok": true,
+          "effective_tflops": 38.701
+        },
+        "w8a8_triton_tn_uncached": {
+          "median_ms": 3.8894,
+          "mean_ms": 3.9024,
+          "min_ms": 3.5189,
+          "effective_tops": 53.005,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_triton_tn_act_cached": {
+          "median_ms": 3.5228,
+          "mean_ms": 3.53,
+          "min_ms": 3.2511,
+          "effective_tops": 58.521,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_triton_nn_uncached": {
+          "median_ms": 3.9893,
+          "mean_ms": 4.0022,
+          "min_ms": 3.4955,
+          "effective_tops": 51.678,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_eager_tn_uncached": {
+          "median_ms": 25.4405,
+          "mean_ms": 25.3506,
+          "min_ms": 24.2216,
+          "effective_tops": 8.104,
+          "cosine_sim_vs_ref": 1.0,
+          "ok": true
+        }
+      },
+      {
+        "name": "mlp_down_6144x16384",
+        "M": 1024,
+        "K": 16384,
+        "N": 6144,
+        "bf16_linear": {
+          "median_ms": 8.0338,
+          "mean_ms": 8.0294,
+          "min_ms": 7.6833,
+          "ok": true,
+          "effective_tflops": 25.661
+        },
+        "w8a8_triton_tn_uncached": {
+          "median_ms": 5.3158,
+          "mean_ms": 5.3559,
+          "min_ms": 5.0125,
+          "effective_tops": 38.782,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_triton_tn_act_cached": {
+          "median_ms": 4.2579,
+          "mean_ms": 4.277,
+          "min_ms": 4.0149,
+          "effective_tops": 48.418,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_triton_nn_uncached": {
+          "median_ms": 4.4498,
+          "mean_ms": 4.4504,
+          "min_ms": 4.1635,
+          "effective_tops": 46.33,
+          "cosine_sim_vs_ref": 0.999992,
+          "ok": true
+        },
+        "w8a8_eager_tn_uncached": {
+          "median_ms": 55.8546,
+          "mean_ms": 55.7006,
+          "min_ms": 54.272,
+          "effective_tops": 3.691,
+          "cosine_sim_vs_ref": 1.0,
+          "ok": true
+        }
+      }
+    ],
+    "end_to_end_mlp_block": {
+      "M": 1024,
+      "K": 6144,
+      "H": 16384,
+      "bf16_mlp": {
+        "median_ms": 18.7885,
+        "mean_ms": 18.8202,
+        "min_ms": 18.0911
+      },
+      "w8a8_fused_triton_mlp": {
+        "median_ms": 11.3566,
+        "mean_ms": 11.2433,
+        "min_ms": 10.4499
+      },
+      "speedup_vs_bf16": 1.654,
+      "parity_cosine_sim": 0.999942,
+      "ok": true
+    }
+  },
+  "pytest_summary": {
+    "test_file": "tests/test_convrot_kernels.py",
+    "python_exe": "D:\\krea2-xpu-env\\Scripts\\python.exe",
+    "collected": 22,
+    "passed": 16,
+    "failed": 6,
+    "duration_s": 28.99,
+    "failed_tests": [
+      "test_triton_fused_convrot_on_accelerator[64-1024]",
+      "test_triton_fused_convrot_on_accelerator[256-1024]",
+      "test_triton_fused_convrot_on_accelerator[256-6144]",
+      "test_triton_v4_rmsnorm_adaln_convrot_on_accelerator",
+      "test_triton_fused_mlp_block_on_accelerator",
+      "test_triton_fused_swiglu_down_on_accelerator"
+    ],
+    "failure_root_cause": "ALL 6 failures happen inside krea2_intel_xpu/reference.py:144 (w8a8_convrot_linear_ref) because it only checks x_q.device.type == \"cuda\" for torch._int_mm and falls through to torch.matmul(int32, int32) on XPU, which oneDNN rejects. All Triton-XPU kernels themselves passed numeric assertions (cos >= 0.99994, max_int8_diff <= 1) on real Arc B390."
+  },
+  "real_hardware_findings": [
+    "Peak real Arc B390 XMX INT8 throughput: 98.77 TOPS in native oneDNN s8*s8->bf16 fused TN (ba) on mlp_gate_up [16384,6144] (2.54x over BF16 38.89 TFLOPS) and 90.18 TOPS in PyTorch torch._int_mm TN (2.19x over BF16 41.15 TFLOPS).",
+    "Fused oneDNN post-op epilogue (w_scale mask=1<<1 + binary_mul({M,1}) x_scale + binary_add({1,N}) bias -> bf16) has ZERO overhead and actually outperforms raw s8*s8->s32 (2.087 ms vs 2.176 ms on mlp_gate_up) due to 2x lower output memory bandwidth.",
+    "Layout asymmetry on Arc B390 XMX: wide-N mlp_gate_up [16384,6144] prefers zero-copy TN (ba) (98.77 vs 95.51 TOPS in oneDNN; 90.18 vs 80.32 TOPS in PyTorch), whereas deep-K mlp_down [6144,16384] strongly prefers pre-transposed NN (ab) (71.84 vs 53.64 TOPS = 1.34x faster in oneDNN; 66.30 vs 51.89 TOPS = 1.28x faster in PyTorch).",
+    "Triton-XPU 3.9.1 works natively on Windows 11 Intel Arc B390 with ZERO SPIR-V errors once MSVC cl.exe (VS 2022 vcvars64.bat) is on PATH (do NOT source oneAPI setvars.bat before PyTorch XPU to avoid SYCL RT DLL clashes).",
+    "Triton-XPU v4 kernels achieve 33x-40x speedup over PyTorch eager ConvRot on B390 (e.g., fused_rmsnorm_adaln_convrot_rht_quant_int8 K=6144: 0.529 ms vs 21.15 ms eager; fused_int32_epilogue N=16384: 1.373 ms / 97.79 GB/s vs 6.403 ms eager), giving 1.65x real end-to-end speedup on full Krea 2 SwiGLU MLP block (11.36 ms vs 18.79 ms BF16, cos=0.999942).",
+    "Two concrete real-XPU source bugs to fix in repo: (1) sycl/w8a8_convrot_xpu.cpp line 331 replace DNNL_ARG_SRC mask=1<<0 with binary_mul({M,1}) post-op + binary_add({1,N}) bias; (2) krea2_intel_xpu/reference.py line 130-144 add \"xpu\" alongside \"cuda\" so w8a8_convrot_linear_ref uses torch._int_mm on XPU instead of unsupported torch.matmul(int32, int32).",
+    "Note on PyTorch XPU get_device_properties(0): reports has_subgroup_matrix_multiply_accumulate=False and has_bfloat16_conversions=False on B390 even though XMX DPAS INT8/BF16 runs at 90-98.8 TOPS / 38-41.7 TFLOPS; do not gate XMX paths on that property flag."
+  ],
+  "disk_space_end_gb": {
+    "C_free_gb": 1.37,
+    "C_used_gb": 298.63,
+    "D_free_gb": 67.72,
+    "D_used_gb": 556.84
+  }
+}

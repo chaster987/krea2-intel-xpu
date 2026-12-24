@@ -1,0 +1,92 @@
+{
+  "device": "xpu",
+  "sycl_ext": true,
+  "streaming_auto_budget": {
+    "label": "Auto-Budget Zero-Swap Streaming",
+    "resident_blocks": 17,
+    "streamed_blocks": 11,
+    "load_time_s": 16.48,
+    "load_gb_s": 0.47,
+    "gpu_alloc_gb": 7.92,
+    "pagefile_before_mb": 1854,
+    "pagefile_after_load_mb": 1858,
+    "pagefile_after_close_mb": 2410,
+    "resolutions": {
+      "512x512": {
+        "total_ms": 5870.1,
+        "resident_blocks": 17,
+        "streamed_blocks": 11,
+        "resident_ms": 250.5,
+        "stream_phase_ms": 5619.6,
+        "pagefile_mb": 1856,
+        "avail_phys_gb": 4.1
+      },
+      "1024x1024": {
+        "total_ms": 7308.8,
+        "resident_blocks": 17,
+        "streamed_blocks": 11,
+        "resident_ms": 1433.1,
+        "stream_phase_ms": 5875.6,
+        "pagefile_mb": 1856,
+        "avail_phys_gb": 3.21
+      }
+    }
+  },
+  "high_resident": {
+    "label": "High-Resident (18/28 blocks)",
+    "resident_blocks": 18,
+    "streamed_blocks": 10,
+    "load_time_s": 16.01,
+    "load_gb_s": 0.52,
+    "gpu_alloc_gb": 8.36,
+    "pagefile_before_mb": 2410,
+    "pagefile_after_load_mb": 2410,
+    "pagefile_after_close_mb": 2410,
+    "resolutions": {
+      "512x512": {
+        "total_ms": 2451.3,
+        "resident_blocks": 18,
+        "streamed_blocks": 10,
+        "resident_ms": 255.5,
+        "stream_phase_ms": 2195.8,
+        "pagefile_mb": 2410,
+        "avail_phys_gb": 4.73
+      },
+      "1024x1024": {
+        "total_ms": 5485.4,
+        "resident_blocks": 18,
+        "streamed_blocks": 10,
+        "resident_ms": 1443.3,
+        "stream_phase_ms": 4042.1,
+        "pagefile_mb": 2410,
+        "avail_phys_gb": 4.01
+      }
+    }
+  },
+  "full_878_pipeline": {
+    "dit_load_s": 24.17,
+    "dit_gpu_alloc_gb": 7.08,
+    "pagefile_before_mb": 2409,
+    "pagefile_peak_dit_mb": 2409,
+    "512x512_4step_s": 36.216,
+    "512x512_step_ms": [
+      9213.8,
+      8962.6,
+      7593.6,
+      7594.6
+    ],
+    "512x512_vae_ms": 2569.3,
+    "512x512_total_s": 38.785,
+    "1024x1024_4step_s": 36.643,
+    "1024x1024_step_ms": [
+      9623.3,
+      8845.7,
+      8799.2,
+      9101.5
+    ],
+    "1024x1024_vae_ms": 1656.2,
+    "1024x1024_total_s": 38.3,
+    "vae_load_ms": 671.7,
+    "out_png": "D:\\krea2-xpu-cache\\krea2_b390_full12b_512.png"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "device": "xpu",
+  "sycl_ext": true,
+  "real_vae": {
+    "file": "D:\\krea2-xpu-cache\\models\\qwen_image_vae.safetensors",
+    "load_ms": 611.1,
+    "resolutions": {
+      "512x512": {
+        "decode_ms": 145.1,
+        "peak_gpu_gb": 0.36
+      },
+      "1024x1024": {
+        "decode_ms": 605.1,
+        "peak_gpu_gb": 1.28
+      }
+    }
+  }
+}

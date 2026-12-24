@@ -1,0 +1,657 @@
+"""Unit and numerical parity tests for Krea 2 W8A8 INT8 ConvRot Intel XPU / Triton v2 kernels."""
+
+from __future__ import annotations
+
+import gc
+import sys
+import types
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from krea2_intel_xpu.comfy_bridge import patch_comfyui_xpu_int8
+from krea2_intel_xpu.modules import (
+	Krea2FusedMMDiTBlock,
+	Krea2FusedQKVGateProj,
+	Krea2FusedSwiGLUMLP,
+	Krea2INT8ConvRotLinear,
+)
+from krea2_intel_xpu.sycl_ext import load_sycl_ext
+from krea2_intel_xpu.reference import (
+	build_regular_hadamard,
+	fast_regular_hadamard_radix4,
+	quantize_int8_convrot_weight_ref,
+	w8a8_convrot_linear_ref,
+)
+from krea2_intel_xpu.roofline import HARDWARE_SPECS, krea2_step_roofline
+from krea2_intel_xpu.runtime import probe_device
+from krea2_intel_xpu.triton_kernels import (
+	TRITON_AVAILABLE,
+	ActivationConvRotCache,
+	WeightTransposeCache,
+	fused_convrot_rht_quant_int8,
+	fused_rmsnorm_adaln_convrot_rht_quant_int8,
+	fused_swiglu_convrot_rht_quant_int8,
+	krea2_w8a8_convrot_linear,
+	krea2_w8a8_fused_mlp_block,
+	krea2_w8a8_rms_modulated_linear,
+	krea2_w8a8_swiglu_down_linear,
+)
+
+
+@pytest.mark.parametrize("group_size", [4, 16, 64, 256])
+def test_radix4_frht_matches_kronecker_matrix(group_size: int) -> None:
+	torch.manual_seed(0)
+	x = torch.randn(13, group_size * 3, dtype=torch.float32)
+	h = build_regular_hadamard(group_size, dtype=torch.float32)
+	ref = torch.matmul(x.reshape(13, 3, group_size), h).reshape_as(x)
+	got = fast_regular_hadamard_radix4(x, group_size=group_size)
+	torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_kronecker_16x16_identity_matches_h256() -> None:
+	"""Verify v @ H_256 == flatten(H_16 @ V @ H_16)."""
+	torch.manual_seed(1)
+	v = torch.randn(7, 256, dtype=torch.float32)
+	h256 = build_regular_hadamard(256, dtype=torch.float32)
+	h16 = build_regular_hadamard(16, dtype=torch.float32)
+
+	ref = v @ h256
+	v_mat = v.reshape(7, 16, 16)
+	got = torch.matmul(torch.matmul(h16, v_mat), h16).reshape(7, 256)
+	torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+	"shape,n_out,group_size,convrot,per_channel,with_bias,with_residual",
+	[
+		((2, 16, 512), 256, 256, True, True, True, False),
+		((1, 17, 768), 512, 256, True, False, False, True),
+		((4, 8, 512), 256, 64, True, True, True, True),
+		((3, 5, 256), 128, 256, False, True, True, False),
+	],
+)
+def test_krea2_w8a8_convrot_linear_parity_cpu(
+	shape: tuple[int, ...],
+	n_out: int,
+	group_size: int,
+	convrot: bool,
+	per_channel: bool,
+	with_bias: bool,
+	with_residual: bool,
+) -> None:
+	torch.manual_seed(42)
+	k = shape[-1]
+	x = torch.randn(*shape, dtype=torch.float32)
+	w_fp = torch.randn(n_out, k, dtype=torch.float32) * 0.05
+	if convrot:
+		qw, w_scale = quantize_int8_convrot_weight_ref(w_fp, group_size=group_size)
+	else:
+		absmax = w_fp.abs().amax(dim=-1, keepdim=True)
+		w_scale = (absmax / 127.0).clamp(min=1e-12).squeeze(-1)
+		qw = torch.clamp(torch.round(w_fp / w_scale.unsqueeze(-1)), -127, 127).to(torch.int8)
+
+	if not per_channel:
+		w_scale = w_scale.mean().reshape(1)
+
+	bias = torch.randn(n_out, dtype=torch.float32) * 0.1 if with_bias else None
+	residual = torch.randn(*shape[:-1], n_out, dtype=torch.float32) if with_residual else None
+	residual_scale = torch.randn(n_out, dtype=torch.float32) * 0.5 if with_residual else None
+
+	ref = w8a8_convrot_linear_ref(
+		x,
+		qw,
+		w_scale,
+		bias,
+		out_dtype=torch.float32,
+		convrot=convrot,
+		convrot_groupsize=group_size,
+		residual=residual,
+		residual_scale=residual_scale,
+	)
+	got = krea2_w8a8_convrot_linear(
+		x,
+		qw,
+		w_scale,
+		bias,
+		out_dtype=torch.float32,
+		convrot=convrot,
+		convrot_groupsize=group_size,
+		residual=residual,
+		residual_scale=residual_scale,
+		act_cache=None,
+		use_triton=False,
+	)
+	torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_fused_swiglu_convrot_down_linear_cpu() -> None:
+	torch.manual_seed(9)
+	gate = torch.randn(2, 8, 1024, dtype=torch.float32)
+	up = torch.randn(2, 8, 1024, dtype=torch.float32)
+	w_fp = torch.randn(256, 1024, dtype=torch.float32) * 0.05
+	qw, w_scale = quantize_int8_convrot_weight_ref(w_fp, group_size=256)
+
+	ref_act = F.silu(gate) * up
+	ref = w8a8_convrot_linear_ref(ref_act, qw, w_scale, out_dtype=torch.float32, convrot=True, convrot_groupsize=256)
+	got = krea2_w8a8_swiglu_down_linear(gate, up, qw, w_scale, out_dtype=torch.float32, use_triton=False)
+	torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_weight_transpose_cache_hit_and_invalidation() -> None:
+	cache = WeightTransposeCache()
+	w = torch.randint(-127, 127, (64, 128), dtype=torch.int8)
+	t1 = cache.get_transposed(w)
+	t2 = cache.get_transposed(w)
+	assert t1 is t2
+	assert t1.is_contiguous()
+	torch.testing.assert_close(t1, w.t())
+
+	w[0, 0] = 0 if w[0, 0].item() != 0 else 1
+	t3 = cache.get_transposed(w)
+	assert t3 is not t1
+	torch.testing.assert_close(t3, w.t())
+
+
+def test_activation_convrot_cache_shared_input_invalidation_and_gc() -> None:
+	act_cache = ActivationConvRotCache()
+	x = torch.randn(8, 256, dtype=torch.float32)
+	w1, ws1 = quantize_int8_convrot_weight_ref(torch.randn(64, 256) * 0.05, group_size=256)
+	w2, ws2 = quantize_int8_convrot_weight_ref(torch.randn(64, 256) * 0.05, group_size=256)
+
+	# First call populates cache; second call with identical x (e.g. wq -> wk -> wv -> gate) hits!
+	_ = krea2_w8a8_convrot_linear(x, w1, ws1, act_cache=act_cache, use_triton=False)
+	assert act_cache.misses == 1 and act_cache.hits == 0
+	_ = krea2_w8a8_convrot_linear(x, w2, ws2, act_cache=act_cache, use_triton=False)
+	assert act_cache.misses == 1 and act_cache.hits == 1
+
+	# In-place mutation bumps _version and misses
+	x.add_(1.0)
+	_ = krea2_w8a8_convrot_linear(x, w2, ws2, act_cache=act_cache, use_triton=False)
+	assert act_cache.misses == 2 and act_cache.hits == 1
+
+	# Dropping x triggers weakref.finalize eviction
+	del x
+	gc.collect()
+	assert act_cache._entry is None
+
+
+def test_comfy_bridge_patches_real_registry_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+	comfy_pkg = types.ModuleType("comfy")
+	mm_mod = types.ModuleType("comfy.model_management")
+	mm_mod.get_torch_device = lambda: types.SimpleNamespace(type="xpu")  # type: ignore[attr-defined]
+	mm_mod.supports_int8_compute = lambda device=None: False  # type: ignore[attr-defined]
+
+	ck_pkg = types.ModuleType("comfy_kitchen")
+	ck_tensor_pkg = types.ModuleType("comfy_kitchen.tensor")
+	ck_int8_mod = types.ModuleType("comfy_kitchen.tensor.int8")
+
+	class _FakeLayout:
+		@classmethod
+		def supports_fast_matmul(cls) -> bool:
+			return False
+
+	ck_int8_mod.TensorWiseINT8Layout = _FakeLayout  # type: ignore[attr-defined]
+
+	class _FakeRegistry:
+		def __init__(self) -> None:
+			self._priority = ["cuda", "triton", "eager"]
+			self.backends: dict[str, tuple[object, dict]] = {}
+
+		def register(self, name: str, module: object, capabilities: dict) -> None:
+			self.backends[name] = (module, capabilities)
+
+		def set_priority(self, prio: list[str]) -> None:
+			self._priority = list(prio)
+
+	fake_reg = _FakeRegistry()
+	ck_reg_mod = types.ModuleType("comfy_kitchen.registry")
+	ck_reg_mod.registry = fake_reg  # type: ignore[attr-defined]
+
+	for name, mod in [
+		("comfy", comfy_pkg),
+		("comfy.model_management", mm_mod),
+		("comfy_kitchen", ck_pkg),
+		("comfy_kitchen.tensor", ck_tensor_pkg),
+		("comfy_kitchen.tensor.int8", ck_int8_mod),
+		("comfy_kitchen.registry", ck_reg_mod),
+	]:
+		monkeypatch.setitem(sys.modules, name, mod)
+
+	status = patch_comfyui_xpu_int8()
+	assert status == {"model_management": True, "int8_layout": True, "kitchen_registry": True}
+	assert mm_mod.supports_int8_compute() is True
+	assert "xpu_krea2" in fake_reg.backends
+	assert fake_reg._priority[0] == "xpu_krea2"
+	mod_obj, caps = fake_reg.backends["xpu_krea2"]
+	assert hasattr(mod_obj, "int8_linear")
+	assert set(caps.keys()) >= {"int8_linear", "quantize_and_rotate_rowwise", "quantize_int8_rowwise"}
+
+
+def _detect_accel_device() -> str | None:
+	if hasattr(torch, "xpu") and torch.xpu.is_available():
+		return "xpu"
+	if torch.cuda.is_available():
+		return "cuda"
+	return None
+
+
+@pytest.mark.skipif(not TRITON_AVAILABLE or _detect_accel_device() is None, reason="Requires Triton + CUDA/XPU")
+@pytest.mark.parametrize("group_size,k_dim", [(64, 1024), (256, 1024), (256, 6144)])
+def test_triton_fused_convrot_on_accelerator(group_size: int, k_dim: int) -> None:
+	dev = _detect_accel_device()
+	assert dev is not None
+	torch.manual_seed(7)
+	x = torch.randn(32, k_dim, device=dev, dtype=torch.bfloat16)
+	w_fp = torch.randn(512, k_dim, device=dev, dtype=torch.float32) * 0.05
+	qw, w_scale = quantize_int8_convrot_weight_ref(w_fp, group_size=group_size)
+	bias = torch.randn(512, device=dev, dtype=torch.bfloat16) * 0.1
+
+	xq_ref, xs_ref = fused_convrot_rht_quant_int8(x, group_size=group_size, use_triton=False)
+	xq_tri, xs_tri = fused_convrot_rht_quant_int8(x, group_size=group_size, use_triton=True)
+	torch.testing.assert_close(xs_tri, xs_ref, rtol=1e-3, atol=1e-3)
+	assert (xq_tri.to(torch.int16) - xq_ref.to(torch.int16)).abs().max().item() <= 1
+
+	ref = w8a8_convrot_linear_ref(
+		x, qw, w_scale, bias, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=group_size
+	)
+	got = krea2_w8a8_convrot_linear(
+		x, qw, w_scale, bias, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=group_size, use_triton=True
+	)
+	cos = torch.nn.functional.cosine_similarity(got.float().flatten(), ref.float().flatten(), dim=0).item()
+	assert cos > 0.999
+
+
+def test_fused_mlp_block_parity_cpu() -> None:
+	torch.manual_seed(13)
+	x = torch.randn(2, 8, 512, dtype=torch.float32)
+	wg, wsg = quantize_int8_convrot_weight_ref(torch.randn(1024, 512) * 0.05, group_size=256)
+	wu, wsu = quantize_int8_convrot_weight_ref(torch.randn(1024, 512) * 0.05, group_size=256)
+	wd, wsd = quantize_int8_convrot_weight_ref(torch.randn(512, 1024) * 0.05, group_size=256)
+
+	g_ref = w8a8_convrot_linear_ref(x, wg, wsg, out_dtype=torch.float32, convrot=True, convrot_groupsize=256)
+	u_ref = w8a8_convrot_linear_ref(x, wu, wsu, out_dtype=torch.float32, convrot=True, convrot_groupsize=256)
+	d_ref = w8a8_convrot_linear_ref(F.silu(g_ref) * u_ref, wd, wsd, out_dtype=torch.float32, convrot=True, convrot_groupsize=256)
+
+	w_gu = torch.cat([wg, wu], dim=0).contiguous()
+	d_got = krea2_w8a8_fused_mlp_block(x, w_gu, wsg, wsu, wd, wsd, out_dtype=torch.float32, use_triton=False)
+	torch.testing.assert_close(d_got, d_ref, rtol=1e-4, atol=1e-4)
+
+
+def test_v4_rmsnorm_adaln_convrot_linear_cpu() -> None:
+	torch.manual_seed(21)
+	x = torch.randn(2, 8, 512, dtype=torch.float32)
+	norm_w = torch.randn(512, dtype=torch.float32) * 0.5 + 1.0
+	mod_scale = torch.randn(16, 512, dtype=torch.float32) * 0.2 + 1.0
+	mod_shift = torch.randn(512, dtype=torch.float32) * 0.1
+	qw, ws = quantize_int8_convrot_weight_ref(torch.randn(256, 512) * 0.05, group_size=256)
+
+	x2 = x.reshape(16, 512)
+	rms = torch.rsqrt(x2.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+	y_ref_in = (x2 * rms * norm_w.unsqueeze(0) * mod_scale + mod_shift.unsqueeze(0)).reshape(2, 8, 512)
+	ref = w8a8_convrot_linear_ref(y_ref_in, qw, ws, out_dtype=torch.float32, convrot=True, convrot_groupsize=256)
+	got = krea2_w8a8_rms_modulated_linear(
+		x,
+		qw,
+		ws,
+		norm_weight=norm_w,
+		norm_eps=1e-6,
+		modulation_scale=mod_scale,
+		modulation_shift=mod_shift,
+		out_dtype=torch.float32,
+		use_triton=False,
+	)
+	torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_high_level_framework_modules_and_roofline_cpu() -> None:
+	torch.manual_seed(23)
+	lin = torch.nn.Linear(512, 256, bias=True)
+	q_lin = Krea2INT8ConvRotLinear.from_float(lin, convrot=True, convrot_groupsize=256, out_dtype=torch.float32)
+	x = torch.randn(2, 8, 512, dtype=torch.float32)
+	y_fp = lin(x)
+	y_q = q_lin(x)
+	cos = F.cosine_similarity(y_q.flatten(), y_fp.flatten(), dim=0).item()
+	assert cos > 0.995
+
+	# Horizontally fused QKVGate module
+	wq, wsq = quantize_int8_convrot_weight_ref(torch.randn(256, 512) * 0.05, group_size=256)
+	wk, wsk = quantize_int8_convrot_weight_ref(torch.randn(128, 512) * 0.05, group_size=256)
+	wv, wsv = quantize_int8_convrot_weight_ref(torch.randn(128, 512) * 0.05, group_size=256)
+	wg, wsg = quantize_int8_convrot_weight_ref(torch.randn(256, 512) * 0.05, group_size=256)
+	qkvg_mod = Krea2FusedQKVGateProj(wq, wsq, wk, wsk, wv, wsv, wg, wsg, out_dtype=torch.float32)
+	q, k, v, g = qkvg_mod(x)
+	assert q.shape == (2, 8, 256) and k.shape == (2, 8, 128) and v.shape == (2, 8, 128) and g.shape == (2, 8, 256)
+
+	# Fused SwiGLU MLP module
+	wmg, wsmg = quantize_int8_convrot_weight_ref(torch.randn(1024, 512) * 0.05, group_size=256)
+	wmu, wsmu = quantize_int8_convrot_weight_ref(torch.randn(1024, 512) * 0.05, group_size=256)
+	wmd, wsmd = quantize_int8_convrot_weight_ref(torch.randn(512, 1024) * 0.05, group_size=256)
+	mlp_mod = Krea2FusedSwiGLUMLP(wmg, wsmg, wmu, wsmu, wmd, wsmd, out_dtype=torch.float32)
+	assert mlp_mod(x).shape == (2, 8, 512)
+
+	# Runtime prober & Roofline analyzer
+	prof = probe_device("cpu")
+	assert prof.device_type == "cpu" and "CPU" in prof.summary()
+	rf = krea2_step_roofline(HARDWARE_SPECS["arc_b390_xe3"], m_tokens=1024)
+	assert rf["weight_gb_int8"] > 10.0 and rf["int8_roofline_ms"] > 0.0
+
+
+@pytest.mark.skipif(not TRITON_AVAILABLE or _detect_accel_device() is None, reason="Requires Triton + CUDA/XPU")
+def test_triton_v4_rmsnorm_adaln_convrot_on_accelerator() -> None:
+	dev = _detect_accel_device()
+	assert dev is not None
+	torch.manual_seed(29)
+	x = torch.randn(32, 2048, device=dev, dtype=torch.bfloat16)
+	norm_w = torch.randn(2048, device=dev, dtype=torch.bfloat16) * 0.3 + 1.0
+	mod_scale = torch.randn(2048, device=dev, dtype=torch.bfloat16) * 0.2 + 1.0
+	mod_shift = torch.randn(2048, device=dev, dtype=torch.bfloat16) * 0.1
+	qw, ws = quantize_int8_convrot_weight_ref(torch.randn(512, 2048, device=dev) * 0.05, group_size=256)
+
+	x_f = x.float()
+	rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+	y_ref_in = (x_f * rms * norm_w.float() * mod_scale.float() + mod_shift.float()).to(torch.bfloat16)
+	ref = w8a8_convrot_linear_ref(y_ref_in, qw, ws, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=256)
+	got = krea2_w8a8_rms_modulated_linear(
+		x,
+		qw,
+		ws,
+		norm_weight=norm_w,
+		norm_eps=1e-6,
+		modulation_scale=mod_scale,
+		modulation_shift=mod_shift,
+		out_dtype=torch.bfloat16,
+		use_triton=True,
+	)
+	cos = F.cosine_similarity(got.float().flatten(), ref.float().flatten(), dim=0).item()
+	assert cos > 0.999
+
+
+@pytest.mark.skipif(not TRITON_AVAILABLE or _detect_accel_device() is None, reason="Requires Triton + CUDA/XPU")
+def test_triton_fused_mlp_block_on_accelerator() -> None:
+	dev = _detect_accel_device()
+	assert dev is not None
+	torch.manual_seed(15)
+	x = torch.randn(32, 1024, device=dev, dtype=torch.bfloat16)
+	wg, wsg = quantize_int8_convrot_weight_ref(torch.randn(2048, 1024, device=dev) * 0.05, group_size=256)
+	wu, wsu = quantize_int8_convrot_weight_ref(torch.randn(2048, 1024, device=dev) * 0.05, group_size=256)
+	wd, wsd = quantize_int8_convrot_weight_ref(torch.randn(1024, 2048, device=dev) * 0.05, group_size=256)
+
+	g_ref = w8a8_convrot_linear_ref(x, wg, wsg, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=256)
+	u_ref = w8a8_convrot_linear_ref(x, wu, wsu, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=256)
+	d_ref = w8a8_convrot_linear_ref(
+		(F.silu(g_ref.float()) * u_ref.float()).to(torch.bfloat16),
+		wd,
+		wsd,
+		out_dtype=torch.bfloat16,
+		convrot=True,
+		convrot_groupsize=256,
+	)
+
+	w_gu = torch.cat([wg, wu], dim=0).contiguous()
+	d_got = krea2_w8a8_fused_mlp_block(x, w_gu, wsg, wsu, wd, wsd, out_dtype=torch.bfloat16, use_triton=True)
+	cos = F.cosine_similarity(d_got.float().flatten(), d_ref.float().flatten(), dim=0).item()
+	assert cos > 0.999
+
+
+@pytest.mark.skipif(not TRITON_AVAILABLE or _detect_accel_device() is None, reason="Requires Triton + CUDA/XPU")
+def test_triton_fused_swiglu_down_on_accelerator() -> None:
+	dev = _detect_accel_device()
+	assert dev is not None
+	torch.manual_seed(11)
+	gate = torch.randn(32, 2048, device=dev, dtype=torch.bfloat16)
+	up = torch.randn(32, 2048, device=dev, dtype=torch.bfloat16)
+	w_fp = torch.randn(512, 2048, device=dev, dtype=torch.float32) * 0.05
+	qw, w_scale = quantize_int8_convrot_weight_ref(w_fp, group_size=256)
+
+	ref_act = F.silu(gate.float()) * up.float()
+	ref = w8a8_convrot_linear_ref(
+		ref_act.to(torch.bfloat16), qw, w_scale, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=256
+	)
+	got = krea2_w8a8_swiglu_down_linear(gate, up, qw, w_scale, out_dtype=torch.bfloat16, use_triton=True)
+	cos = torch.nn.functional.cosine_similarity(got.float().flatten(), ref.float().flatten(), dim=0).item()
+	assert cos > 0.999
+
+
+def test_krea2_fused_mmdit_block_parity_cpu() -> None:
+	torch.manual_seed(31)
+	bsz, seq, dim, h_dim = 1, 8, 512, 1024
+	x = torch.randn(bsz, seq, dim, dtype=torch.float32)
+	nw = torch.randn(dim, dtype=torch.float32) * 0.2 + 1.0
+	ms = torch.randn(dim, dtype=torch.float32) * 0.2 + 1.0
+	msh = torch.randn(dim, dtype=torch.float32) * 0.1
+
+	wq, wsq = quantize_int8_convrot_weight_ref(torch.randn(dim, dim) * 0.03, group_size=256)
+	wk, wsk = quantize_int8_convrot_weight_ref(torch.randn(dim // 4, dim) * 0.03, group_size=256)
+	wv, wsv = quantize_int8_convrot_weight_ref(torch.randn(dim // 4, dim) * 0.03, group_size=256)
+	wga, wsga = quantize_int8_convrot_weight_ref(torch.randn(dim, dim) * 0.03, group_size=256)
+	wo, wso = quantize_int8_convrot_weight_ref(torch.randn(dim, dim) * 0.03, group_size=256)
+	wmg, wsmg = quantize_int8_convrot_weight_ref(torch.randn(h_dim, dim) * 0.03, group_size=256)
+	wmu, wsmu = quantize_int8_convrot_weight_ref(torch.randn(h_dim, dim) * 0.03, group_size=256)
+	wmd, wsmd = quantize_int8_convrot_weight_ref(torch.randn(dim, h_dim) * 0.03, group_size=256)
+
+	block = Krea2FusedMMDiTBlock(
+		Krea2FusedQKVGateProj(wq, wsq, wk, wsk, wv, wsv, wga, wsga, out_dtype=torch.float32),
+		Krea2INT8ConvRotLinear(wo, wso, out_dtype=torch.float32),
+		Krea2FusedSwiGLUMLP(wmg, wsmg, wmu, wsmu, wmd, wsmd, out_dtype=torch.float32),
+		num_heads=8,
+		num_kv_heads=2,
+		head_dim=64,
+	)
+	got = block(x, attn_norm_w=nw, attn_mod_scale=ms, attn_mod_shift=msh, mlp_norm_w=nw, mlp_mod_scale=ms)
+
+	# Reference path
+	xn = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * nw * ms + msh
+	q_r = w8a8_convrot_linear_ref(xn, wq, wsq, out_dtype=torch.float32).view(bsz, seq, 8, 64).transpose(1, 2)
+	k_r = w8a8_convrot_linear_ref(xn, wk, wsk, out_dtype=torch.float32).view(bsz, seq, 2, 64).transpose(1, 2)
+	v_r = w8a8_convrot_linear_ref(xn, wv, wsv, out_dtype=torch.float32).view(bsz, seq, 2, 64).transpose(1, 2)
+	g_r = w8a8_convrot_linear_ref(xn, wga, wsga, out_dtype=torch.float32)
+	ao = F.scaled_dot_product_attention(q_r, k_r, v_r, enable_gqa=True).transpose(1, 2).reshape(bsz, seq, dim)
+	h_r = w8a8_convrot_linear_ref(ao * torch.sigmoid(g_r), wo, wso, out_dtype=torch.float32, residual=x)
+	mn = h_r * torch.rsqrt(h_r.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * nw * ms
+	mg = w8a8_convrot_linear_ref(mn, wmg, wsmg, out_dtype=torch.float32)
+	mu = w8a8_convrot_linear_ref(mn, wmu, wsmu, out_dtype=torch.float32)
+	ref = w8a8_convrot_linear_ref(F.silu(mg) * mu, wmd, wsmd, out_dtype=torch.float32, residual=h_r)
+	torch.testing.assert_close(got, ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.skipif(_detect_accel_device() != "xpu" or load_sycl_ext() is None, reason="Requires Intel XPU + SYCL ext")
+def test_hybrid_v5_sycl_ext_and_mmdit_block_on_xpu() -> None:
+	dev = torch.device("xpu")
+	ext = load_sycl_ext()
+	assert ext is not None
+	torch.manual_seed(37)
+
+	# 1. Verify 1-pass SLM SYCL kernels at BOTH K=6144 (FP32 SLM) and K=16384 (BF16-RNE SLM + strided view)
+	x6 = torch.randn(32, 6144, device=dev, dtype=torch.bfloat16)
+	xq_s, xs_s = ext.rht256_quant(x6)
+	xq_r, xs_r = fused_convrot_rht_quant_int8(x6, group_size=256, use_triton=False)
+	torch.testing.assert_close(xs_s, xs_r, rtol=1e-3, atol=1e-3)
+	assert (xq_s.to(torch.int16) - xq_r.to(torch.int16)).abs().max().item() <= 1
+
+	gu16 = torch.randn(16, 32768, device=dev, dtype=torch.bfloat16)
+	sq_s, ss_s = ext.swiglu_rht256_quant(gu16[:, :16384], gu16[:, 16384:])
+	sq_r, ss_r = fused_swiglu_convrot_rht_quant_int8(gu16[:, :16384], gu16[:, 16384:], group_size=256, use_triton=False)
+	torch.testing.assert_close(ss_s, ss_r, rtol=2e-2, atol=1e-2)
+	assert (sq_s.to(torch.int16) - sq_r.to(torch.int16)).abs().max().item() <= 2
+
+	if hasattr(ext, "sigmoid_gate_rht256_quant"):
+		g6 = torch.randn(32, 6144, device=dev, dtype=torch.bfloat16)
+		gq_s, gs_s = ext.sigmoid_gate_rht256_quant(g6, x6)
+		gq_r, gs_r = fused_convrot_rht_quant_int8(
+			(x6.float() * torch.sigmoid(g6.float())).to(torch.bfloat16), group_size=256, use_triton=False
+		)
+		torch.testing.assert_close(gs_s, gs_r, rtol=2e-3, atol=2e-3)
+		assert (gq_s.to(torch.int16) - gq_r.to(torch.int16)).abs().max().item() <= 1
+
+	# 2. Verify full Krea2FusedMMDiTBlock end-to-end on real Arc XPU with Hybrid v5!
+	bsz, seq, dim, h_dim = 1, 32, 1024, 2048
+	xb = torch.randn(bsz, seq, dim, device=dev, dtype=torch.bfloat16)
+	nw = torch.randn(dim, device=dev, dtype=torch.bfloat16) * 0.2 + 1.0
+	ms = torch.randn(dim, device=dev, dtype=torch.bfloat16) * 0.2 + 1.0
+	msh = torch.randn(dim, device=dev, dtype=torch.bfloat16) * 0.1
+	wq, wsq = quantize_int8_convrot_weight_ref(torch.randn(dim, dim, device=dev) * 0.03, group_size=256)
+	wk, wsk = quantize_int8_convrot_weight_ref(torch.randn(dim // 4, dim, device=dev) * 0.03, group_size=256)
+	wv, wsv = quantize_int8_convrot_weight_ref(torch.randn(dim // 4, dim, device=dev) * 0.03, group_size=256)
+	wga, wsga = quantize_int8_convrot_weight_ref(torch.randn(dim, dim, device=dev) * 0.03, group_size=256)
+	wo, wso = quantize_int8_convrot_weight_ref(torch.randn(dim, dim, device=dev) * 0.03, group_size=256)
+	wmg, wsmg = quantize_int8_convrot_weight_ref(torch.randn(h_dim, dim, device=dev) * 0.03, group_size=256)
+	wmu, wsmu = quantize_int8_convrot_weight_ref(torch.randn(h_dim, dim, device=dev) * 0.03, group_size=256)
+	wmd, wsmd = quantize_int8_convrot_weight_ref(torch.randn(dim, h_dim, device=dev) * 0.03, group_size=256)
+
+	block = Krea2FusedMMDiTBlock(
+		Krea2FusedQKVGateProj(wq, wsq, wk, wsk, wv, wsv, wga, wsga, out_dtype=torch.bfloat16),
+		Krea2INT8ConvRotLinear(wo, wso, out_dtype=torch.bfloat16),
+		Krea2FusedSwiGLUMLP(wmg, wsmg, wmu, wsmu, wmd, wsmd, out_dtype=torch.bfloat16),
+		num_heads=8,
+		num_kv_heads=2,
+		head_dim=128,
+	)
+	got = block(xb, attn_norm_w=nw, attn_mod_scale=ms, attn_mod_shift=msh, mlp_norm_w=nw, mlp_mod_scale=ms)
+	assert torch.isfinite(got).all()
+
+	xf = xb.float()
+	xn = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * nw.float() * ms.float() + msh.float()).to(torch.bfloat16)
+	q_r = w8a8_convrot_linear_ref(xn, wq, wsq, out_dtype=torch.bfloat16).view(bsz, seq, 8, 128).transpose(1, 2)
+	k_r = w8a8_convrot_linear_ref(xn, wk, wsk, out_dtype=torch.bfloat16).view(bsz, seq, 2, 128).transpose(1, 2)
+	v_r = w8a8_convrot_linear_ref(xn, wv, wsv, out_dtype=torch.bfloat16).view(bsz, seq, 2, 128).transpose(1, 2)
+	g_r = w8a8_convrot_linear_ref(xn, wga, wsga, out_dtype=torch.bfloat16)
+	ao = F.scaled_dot_product_attention(q_r, k_r, v_r, enable_gqa=True).transpose(1, 2).reshape(bsz, seq, dim)
+	h_r = w8a8_convrot_linear_ref((ao.float() * torch.sigmoid(g_r.float())).to(torch.bfloat16), wo, wso, out_dtype=torch.bfloat16, residual=xb)
+	hf = h_r.float()
+	mn = (hf * torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * nw.float() * ms.float()).to(torch.bfloat16)
+	mg = w8a8_convrot_linear_ref(mn, wmg, wsmg, out_dtype=torch.bfloat16)
+	mu = w8a8_convrot_linear_ref(mn, wmu, wsmu, out_dtype=torch.bfloat16)
+	ref = w8a8_convrot_linear_ref((F.silu(mg.float()) * mu.float()).to(torch.bfloat16), wmd, wsmd, out_dtype=torch.bfloat16, residual=h_r)
+	cos = F.cosine_similarity(got.float().flatten(), ref.float().flatten(), dim=0).item()
+	assert cos > 0.998, f"Hybrid v5 MMDiTBlock parity cos={cos}"
+
+	# 3. Verify negative pregate/postgate scale-folding + in-place NN w_down + DoubleSharedModulation + QK-Norm!
+	mod_lin = torch.randn(6 * dim, device=dev, dtype=torch.bfloat16) * 0.5  # includes negative gates!
+	tvec = torch.randn(1, 1, 6 * dim, device=dev, dtype=torch.bfloat16) * 0.5
+	prenw = torch.randn(dim, device=dev, dtype=torch.bfloat16) * 0.2 + 1.0
+	postnw = torch.randn(dim, device=dev, dtype=torch.bfloat16) * 0.2 + 1.0
+	qnw = torch.randn(128, device=dev, dtype=torch.float32) * 0.2 + 1.0
+	knw = torch.randn(128, device=dev, dtype=torch.float32) * 0.2 + 1.0
+
+	w_cat = torch.cat([wq, wk, wv, wga], dim=0).contiguous()
+	ws_cat = torch.cat([wsq, wsk, wsv, wsga], dim=0).contiguous()
+	w_gu = torch.cat([wmg, wmu], dim=0).contiguous()
+	ws_gu = torch.cat([wsmg, wsmu], dim=0).contiguous()
+	w_down_nn = wmd.t().contiguous()
+
+	blk_real = Krea2FusedMMDiTBlock(
+		Krea2FusedQKVGateProj.from_packed(w_cat, ws_cat, (dim, dim // 4, dim // 4, dim), out_dtype=torch.bfloat16),
+		Krea2INT8ConvRotLinear(wo, wso, out_dtype=torch.bfloat16),
+		Krea2FusedSwiGLUMLP.from_packed(w_gu, ws_gu, w_down_nn, wsmd, w_down_is_nn=True, out_dtype=torch.bfloat16),
+		num_heads=8,
+		num_kv_heads=2,
+		head_dim=128,
+		norm_eps=1e-5,
+		mod_lin=mod_lin,
+		prenorm_w=prenw,
+		postnorm_w=postnw,
+		qnorm_w=qnw,
+		knorm_w=knw,
+	)
+	got2 = blk_real(xb, tvec=tvec)
+	assert torch.isfinite(got2).all()
+
+	# Exact ComfyUI SingleStreamBlock reference with negative pregate/postgate + QK-Norm
+	prescale, preshift, pregate, postscale, postshift, postgate = (tvec + mod_lin).chunk(6, dim=-1)
+	xn2 = (F.rms_norm(xb.float(), (dim,), weight=prenw.float(), eps=1e-5) * (1.0 + prescale.float()) + preshift.float()).to(torch.bfloat16)
+	q2 = F.rms_norm(w8a8_convrot_linear_ref(xn2, wq, wsq, out_dtype=torch.bfloat16).view(bsz, seq, 8, 128).transpose(1, 2).float(), (128,), weight=qnw, eps=1e-5).to(torch.bfloat16)
+	k2 = F.rms_norm(w8a8_convrot_linear_ref(xn2, wk, wsk, out_dtype=torch.bfloat16).view(bsz, seq, 2, 128).transpose(1, 2).float(), (128,), weight=knw, eps=1e-5).to(torch.bfloat16)
+	v2 = w8a8_convrot_linear_ref(xn2, wv, wsv, out_dtype=torch.bfloat16).view(bsz, seq, 2, 128).transpose(1, 2)
+	g2 = w8a8_convrot_linear_ref(xn2, wga, wsga, out_dtype=torch.bfloat16)
+	ao2 = F.scaled_dot_product_attention(q2, k2, v2, enable_gqa=True).transpose(1, 2).reshape(bsz, seq, dim)
+	h2 = (xb.float() + pregate.float() * w8a8_convrot_linear_ref((ao2.float() * torch.sigmoid(g2.float())).to(torch.bfloat16), wo, wso, out_dtype=torch.bfloat16).float()).to(torch.bfloat16)
+	mn2 = (F.rms_norm(h2.float(), (dim,), weight=postnw.float(), eps=1e-5) * (1.0 + postscale.float()) + postshift.float()).to(torch.bfloat16)
+	mg2 = w8a8_convrot_linear_ref(mn2, wmg, wsmg, out_dtype=torch.bfloat16)
+	mu2 = w8a8_convrot_linear_ref(mn2, wmu, wsmu, out_dtype=torch.bfloat16)
+	ref2 = (h2.float() + postgate.float() * w8a8_convrot_linear_ref((F.silu(mg2.float()) * mu2.float()).to(torch.bfloat16), wmd, wsmd, out_dtype=torch.bfloat16).float()).to(torch.bfloat16)
+	cos2 = F.cosine_similarity(got2.float().flatten(), ref2.float().flatten(), dim=0).item()
+	assert cos2 > 0.998, f"Hybrid v5 negative-gate + in-place NN parity cos={cos2}"
+
+	# 4. Verify fused SYCL Strided QK-Norm + 3-Axis RoPE + Transpose matches PyTorch exact math!
+	if hasattr(ext, "head_rmsnorm_transpose_bf16"):
+		from krea2_intel_xpu.krea2_model import krea2_embed_nd
+		from krea2_intel_xpu.modules import _apply_krea2_rope
+
+		ids = torch.zeros(1, 32, 3, device=dev, dtype=torch.float32)
+		ids[0, :, 1] = torch.arange(32, device=dev) // 8
+		ids[0, :, 2] = torch.arange(32, device=dev) % 8
+		freqs = krea2_embed_nd(ids, headdim=128, theta=1000)
+		qkv_buf = torch.randn(1, 32, 15360, device=dev, dtype=torch.bfloat16)
+		q_strided = qkv_buf[:, :, :6144].view(1, 32, 48, 128)
+		k_strided = qkv_buf[:, :, 6144:7680].view(1, 32, 12, 128)
+
+		q_sy = ext.head_rmsnorm_transpose_bf16(q_strided, qnw, 1e-5, freqs)
+		k_sy = ext.head_rmsnorm_transpose_bf16(k_strided, knw, 1e-5, freqs)
+		q_ref_n = F.rms_norm(q_strided.float(), (128,), weight=qnw, eps=1e-5).to(torch.bfloat16).transpose(1, 2)
+		k_ref_n = F.rms_norm(k_strided.float(), (128,), weight=knw, eps=1e-5).to(torch.bfloat16).transpose(1, 2)
+		q_ref_r, k_ref_r = _apply_krea2_rope(q_ref_n, k_ref_n, freqs)
+		assert F.cosine_similarity(q_sy.float().flatten(), q_ref_r.float().flatten(), dim=0).item() > 0.9999
+		assert F.cosine_similarity(k_sy.float().flatten(), k_ref_r.float().flatten(), dim=0).item() > 0.9999
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_fast_pinned_reader_and_uma_engine_streaming(tmp_path, lazy, monkeypatch) -> None:
+	"""Verify FastPinnedSafetensorsReader & Krea2UMAEngine async double-buffer streaming on a tiny 4-block safetensors."""
+	from safetensors.torch import save_file
+	from krea2_intel_xpu.loader import FastPinnedSafetensorsReader, Krea2UMAEngine
+
+	dev = _detect_accel_device() or "cpu"
+	dim, kv_dim, h_dim = 256, 256, 512
+	tensors: dict[str, torch.Tensor] = {}
+	torch.manual_seed(55)
+	for b in range(4):
+		p = f"blocks.{b}"
+		for name, shape in [
+			("attn.wq", (dim, dim)),
+			("attn.wk", (kv_dim, dim)),
+			("attn.wv", (kv_dim, dim)),
+			("attn.gate", (dim, dim)),
+			("attn.wo", (dim, dim)),
+			("mlp.gate", (h_dim, dim)),
+			("mlp.up", (h_dim, dim)),
+			("mlp.down", (dim, h_dim)),
+		]:
+			qw, ws = quantize_int8_convrot_weight_ref(torch.randn(*shape) * 0.03, group_size=256)
+			tensors[f"{p}.{name}.weight"] = qw
+			tensors[f"{p}.{name}.weight_scale"] = ws.reshape(-1, 1)
+		tensors[f"{p}.mod.lin"] = torch.randn(6 * dim, dtype=torch.bfloat16) * 0.1
+		tensors[f"{p}.prenorm.scale"] = torch.zeros(dim, dtype=torch.float32)
+		tensors[f"{p}.postnorm.scale"] = torch.zeros(dim, dtype=torch.float32)
+		tensors[f"{p}.attn.qknorm.qnorm.scale"] = torch.zeros(128, dtype=torch.float32)
+		tensors[f"{p}.attn.qknorm.knorm.scale"] = torch.zeros(128, dtype=torch.float32)
+
+	sf_file = str(tmp_path / "mini_2blk.safetensors")
+	save_file(tensors, sf_file)
+
+	with FastPinnedSafetensorsReader(sf_file, use_pin_memory=(dev != "cpu")) as rdr:
+		assert rdr.shape_of("blocks.0.mlp.down.weight") == [dim, h_dim]
+
+	eng = Krea2UMAEngine(sf_file, dev, num_blocks=4, max_resident_blocks=2, lazy=lazy, out_dtype=torch.bfloat16)
+	# Override heads for mini dim=256 (2 heads x 128)
+	for blk in eng.resident_blocks + ([eng._stream_slot] if eng._stream_slot is not None else []):
+		blk.num_heads = 2
+		blk.num_kv_heads = 2
+	x = torch.randn(1, 8, dim, device=dev, dtype=torch.bfloat16)
+	tvec = torch.zeros(1, 1, 6 * dim, device=dev, dtype=torch.bfloat16)
+	out, st = eng.run_all_blocks(x, tvec)
+	assert out.shape == (1, 8, dim) and torch.isfinite(out).all()
+	assert st["resident_blocks"] == 2 and st["streamed_blocks"] == 2
+	assert not eng._pending
+	from krea2_intel_xpu import loader
+	for available, expected in [(1,1), (12,4 if lazy else 3), (1,1)]:
+		monkeypatch.setattr(loader, "query_host_memory", lambda: loader.HostMemorySnapshot(32, available, available, 50))
+		assert eng.rebalance(3,3) == expected
+		for blk in eng.resident_blocks:
+			blk.num_heads = blk.num_kv_heads = 2
+		again, _ = eng.run_all_blocks(x, tvec)
+		torch.testing.assert_close(again, out, rtol=0, atol=0)
+		assert not eng._pending
+
+	eng.close()

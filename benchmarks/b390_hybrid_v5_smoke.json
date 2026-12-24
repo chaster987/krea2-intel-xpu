@@ -1,0 +1,38 @@
+{
+  "device_profile": "[xpu] Intel(R) Arc(TM) B390 GPU | triton=True | _int_mm=True | layout=TN (zero-copy w.t()) [1.04x faster] | sycl_ext=True",
+  "sycl_ext_loaded": true,
+  "micro_ms": {
+    "rht256_quant_k6144": 0.361,
+    "rmsnorm_adaln_rht256_k6144": 0.39,
+    "sigmoid_gate_rht256_k6144": 0.35,
+    "swiglu_rht256_strided_k16384": 1.184
+  },
+  "shape_layouts": {
+    "qkvg_cat": "TN",
+    "wo": "TN",
+    "mlp_gu_cat": "TN",
+    "mlp_down": "NN"
+  },
+  "resolutions": {
+    "512x512": {
+      "m_tokens": 1024,
+      "linear_28blks_ms": 309.4,
+      "linear_eff_tops": 80.45,
+      "full_mmdit_28blks_ms": 347.1,
+      "sustained_4step_s": 1.444,
+      "vae_proxy_ms": 7.8,
+      "total_4step_plus_vae_s": 1.452,
+      "peak_gpu_gb": 1.0
+    },
+    "1024x1024": {
+      "m_tokens": 4096,
+      "linear_28blks_ms": 1317.3,
+      "linear_eff_tops": 75.59,
+      "full_mmdit_28blks_ms": 1756.2,
+      "sustained_4step_s": 7.183,
+      "vae_proxy_ms": 28.2,
+      "total_4step_plus_vae_s": 7.211,
+      "peak_gpu_gb": 2.38
+    }
+  }
+}

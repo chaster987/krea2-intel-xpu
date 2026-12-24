@@ -1,0 +1,50 @@
+{
+  "gpu": "Tesla T4",
+  "pytorch": "2.14.1+cu130",
+  "sycl_warnings": 0,
+  "sycl_stdout": "--- 1a. Portable SYCL 2020 (-Wall -Wextra) ---\n[krea2-sycl] Running on device:            Intel(R) Xeon(R) CPU @ 2.00GHz\n[krea2-sycl] GEMM backend: Portable SYCL W8A8 reference kernel\n[krea2-sycl] elapsed=521.415 ms max_int8_diff=0 max_out_diff=0 max_swiglu_int8_diff=0\n[krea2-sycl] PASS: SYCL 2020 Radix-4 ConvRot + SwiGLU + W8A8 + Residual matches reference!\n--- 1b. oneDNN Fused Scale+Bias+Residual Post-Ops (-Wall -Wextra) ---\n[krea2-sycl] Running on device:            Intel(R) Xeon(R) CPU @ 2.00GHz\n[krea2-sycl] GEMM backend: Intel oneDNN s8*s8->s32 with fused scale+bias+residual post-ops\n[krea2-sycl] elapsed=657.967 ms max_int8_diff=0 max_out_diff=0 max_swiglu_int8_diff=0\n[krea2-sycl] PASS: SYCL 2020 Radix-4 ConvRot + SwiGLU + W8A8 + Residual matches reference!\n--- 1c. Intel GPU SPIR-V JIT (-fsycl-targets=spir64) ---\n-rw------- 1 root root 105K Dec 24 10:45 /tmp/krea2_sycl20_spirv.o\n--- 1d. Intel Arc Xe2/Xe3 AOT Compilation via ocloc ---\nInvalid option (arg 1): --version\nCommand was: ocloc --version\nCould not determine device target: bmg.\nError: Cannot get HW Info for device bmg.\nCommand was: /usr/bin/ocloc -output /tmp/w8a8_convrot_xpu-33e127-1fbb26.out -file /tmp/icpx-320c8077cc/w8a8_convrot_xpu-974981-cb9107.spv -output_no_suffix -spirv_input -device bmg\nAOT bmg: unsupported in this ocloc build -> llvm-foreach: command failed with error code: 223\nllvm-foreach: command: \"/usr/bin/ocloc\" \"-output\" \"/tmp/w8a8_convrot_xpu-33e127-1fbb26.out\" \"-file\" \"/tmp/icpx-320c8077cc/w8a8_convrot_xpu-974981-cb9107.spv\" \"-output_no_suffix\" \"-spirv_input\" \"-device\" \"bmg\"\nCould not determine device target: ptl.\nError: Cannot get HW Info for device ptl.\nCommand was: /usr/bin/ocloc -output /tmp/w8a8_convrot_xpu-7c6276-1d46fb.out -file /tmp/icpx-3b2cb75f1a/w8a8_convrot_xpu-4659e1-644eb8.spv -output_no_suffix -spirv_input -device ptl\nAOT ptl: unsupported in this ocloc build -> llvm-foreach: command failed with error code: 223\nllvm-foreach: command: \"/usr/bin/ocloc\" \"-output\" \"/tmp/w8a8_convrot_xpu-7c6276-1d46fb.out\" \"-file\" \"/tmp/icpx-3b2cb75f1a/w8a8_convrot_xpu-4659e1-644eb8.spv\" \"-output_no_suffix\" \"-spirv_input\" \"-device\" \"ptl\"\n",
+  "live_registry_backend": "xpu_krea2",
+  "live_registry_cos": 0.9999642968177795,
+  "real_krea2_block0": {
+    "M=1024": {
+      "block_eager_ms": 136.457,
+      "block_v2_ms": 100.877,
+      "full_28blocks_eager_ms": 3820.8,
+      "full_28blocks_v2_ms": 2824.5,
+      "speedup": 1.353,
+      "min_cos": 0.999916,
+      "act_cache_hits_per_block": 4,
+      "act_cache_misses_per_block": 3,
+      "layer_cos": {
+        "blocks.0.attn.wq": 0.999955,
+        "blocks.0.attn.wk": 0.999955,
+        "blocks.0.attn.wv": 0.999956,
+        "blocks.0.attn.gate": 0.999955,
+        "blocks.0.attn.wo": 0.999959,
+        "blocks.0.mlp.gate": 0.999956,
+        "blocks.0.mlp.up": 0.999956,
+        "blocks.0.mlp.down": 0.999916
+      }
+    },
+    "M=4096": {
+      "block_eager_ms": 515.508,
+      "block_v2_ms": 412.217,
+      "full_28blocks_eager_ms": 14434.2,
+      "full_28blocks_v2_ms": 11542.1,
+      "speedup": 1.251,
+      "min_cos": 0.999916,
+      "act_cache_hits_per_block": 4,
+      "act_cache_misses_per_block": 3,
+      "layer_cos": {
+        "blocks.0.attn.wq": 0.999955,
+        "blocks.0.attn.wk": 0.999956,
+        "blocks.0.attn.wv": 0.999955,
+        "blocks.0.attn.gate": 0.999956,
+        "blocks.0.attn.wo": 0.999959,
+        "blocks.0.mlp.gate": 0.999956,
+        "blocks.0.mlp.up": 0.999956,
+        "blocks.0.mlp.down": 0.999916
+      }
+    }
+  }
+}

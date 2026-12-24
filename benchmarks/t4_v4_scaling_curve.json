@@ -1,0 +1,73 @@
+{
+  "device_profile": "[cuda] Tesla T4 | triton=True | _int_mm=True | layout=TN (zero-copy w.t()) [1.74x faster] | sycl_ext=False",
+  "rmsnorm_adaln_convrot_v4": {
+    "M=256": {
+      "unfused_ms": 0.5986,
+      "fused_ms": 0.1862,
+      "speedup": 3.214,
+      "max_q_diff": 1
+    },
+    "M=1024": {
+      "unfused_ms": 2.0682,
+      "fused_ms": 0.5443,
+      "speedup": 3.8,
+      "max_q_diff": 1
+    },
+    "M=4096": {
+      "unfused_ms": 7.329,
+      "fused_ms": 1.3274,
+      "speedup": 5.521,
+      "max_q_diff": 1
+    }
+  },
+  "scaling_curve_28blks": {
+    "M=64": {
+      "eager_28blks_ms": 818.0,
+      "fp16_28blks_ms": 98.9,
+      "v4_28blks_ms": 72.8,
+      "vs_eager": 11.235,
+      "vs_fp16": 1.358,
+      "eff_tops": 21.37
+    },
+    "M=256": {
+      "eager_28blks_ms": 1273.6,
+      "fp16_28blks_ms": 292.2,
+      "v4_28blks_ms": 185.2,
+      "vs_eager": 6.878,
+      "vs_fp16": 1.578,
+      "eff_tops": 33.61
+    },
+    "M=512": {
+      "eager_28blks_ms": 2002.2,
+      "fp16_28blks_ms": 635.0,
+      "v4_28blks_ms": 350.6,
+      "vs_eager": 5.711,
+      "vs_fp16": 1.811,
+      "eff_tops": 35.5
+    },
+    "M=1024": {
+      "eager_28blks_ms": 3553.2,
+      "fp16_28blks_ms": 1041.3,
+      "v4_28blks_ms": 690.6,
+      "vs_eager": 5.145,
+      "vs_fp16": 1.508,
+      "eff_tops": 36.05
+    },
+    "M=2048": {
+      "eager_28blks_ms": 6815.9,
+      "fp16_28blks_ms": 2256.6,
+      "v4_28blks_ms": 1345.4,
+      "vs_eager": 5.066,
+      "vs_fp16": 1.677,
+      "eff_tops": 37.01
+    },
+    "M=4096": {
+      "eager_28blks_ms": 13296.6,
+      "fp16_28blks_ms": 5193.2,
+      "v4_28blks_ms": 2724.6,
+      "vs_eager": 4.88,
+      "vs_fp16": 1.906,
+      "eff_tops": 36.55
+    }
+  }
+}

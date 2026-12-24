@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "krea2-intel-xpu"
+version = "0.1.0"
+description = "Fused Intel XPU (Arc B390 Xe3 XMX / Triton-XPU / SYCL) W8A8 INT8 ConvRot operators for Krea 2 & ComfyUI"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+	"torch>=2.6",
+]
+
+[project.optional-dependencies]
+dev = [
+	"pytest>=8.0",
+	"safetensors>=0.4",
+]
+
+[tool.setuptools.packages.find]
+include = ["krea2_intel_xpu*"]

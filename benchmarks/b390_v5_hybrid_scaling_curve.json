@@ -1,0 +1,59 @@
+{
+  "device_profile": "[xpu] Intel(R) Arc(TM) B390 GPU | triton=True | _int_mm=True | layout=TN (zero-copy w.t()) [1.57x faster] | sycl_ext=True",
+  "shape_layouts": {
+    "attn_qkv_gate_cat": "TN",
+    "attn_wo": "TN",
+    "mlp_gate_up_cat": "TN",
+    "mlp_down": "NN"
+  },
+  "scaling": {
+    "M=64": {
+      "bf16_blk_ms": 9.25,
+      "v4_blk_ms": 4.378,
+      "bf16_28blks_ms": 259.0,
+      "v4_28blks_ms": 122.6,
+      "speedup_vs_bf16": 2.113,
+      "eff_tops": 12.69
+    },
+    "M=256": {
+      "bf16_blk_ms": 9.67,
+      "v4_blk_ms": 5.2,
+      "bf16_28blks_ms": 270.8,
+      "v4_28blks_ms": 145.6,
+      "speedup_vs_bf16": 1.859,
+      "eff_tops": 42.74
+    },
+    "M=512": {
+      "bf16_blk_ms": 12.856,
+      "v4_blk_ms": 6.483,
+      "bf16_28blks_ms": 360.0,
+      "v4_28blks_ms": 181.5,
+      "speedup_vs_bf16": 1.983,
+      "eff_tops": 68.56
+    },
+    "M=1024": {
+      "bf16_blk_ms": 25.38,
+      "v4_blk_ms": 11.657,
+      "bf16_28blks_ms": 710.7,
+      "v4_28blks_ms": 326.4,
+      "speedup_vs_bf16": 2.177,
+      "eff_tops": 76.27
+    },
+    "M=2048": {
+      "bf16_blk_ms": 55.116,
+      "v4_blk_ms": 27.681,
+      "bf16_28blks_ms": 1543.3,
+      "v4_28blks_ms": 775.1,
+      "speedup_vs_bf16": 1.991,
+      "eff_tops": 64.24
+    },
+    "M=4096": {
+      "bf16_blk_ms": 115.992,
+      "v4_blk_ms": 61.986,
+      "bf16_28blks_ms": 3247.8,
+      "v4_28blks_ms": 1735.6,
+      "speedup_vs_bf16": 1.871,
+      "eff_tops": 57.37
+    }
+  }
+}
