@@ -1,6 +1,12 @@
 """Krea 2 W8A8 INT8 ConvRot Acceleration Framework for Intel Arc XPU (Xe3/Xe2) & NVIDIA CUDA."""
 
-from krea2_intel_xpu.comfy_bridge import is_xpu_available, patch_comfyui_xpu_int8
+from krea2_intel_xpu.comfy_bridge import (
+	get_xpu_bridge_config,
+	is_xpu_available,
+	patch_comfyui_xpu_int8,
+	register_comfy_kitchen_backend,
+	unregister_comfy_kitchen_backend,
+)
 from krea2_intel_xpu.krea2_model import Krea2SingleStreamDiT, krea2_embed_nd, wan21_unnormalize_latent
 from krea2_intel_xpu.loader import (
 	FastPinnedSafetensorsReader,
@@ -17,7 +23,7 @@ from krea2_intel_xpu.modules import (
 	Krea2FusedSwiGLUMLP,
 	Krea2INT8ConvRotLinear,
 )
-from krea2_intel_xpu.sycl_ext import is_sycl_ext_available, load_sycl_ext
+from krea2_intel_xpu.sycl_ext import is_sycl_ext_available, load_sycl_ext, reset_sycl_ext_cache
 from krea2_intel_xpu.reference import (
 	build_regular_hadamard,
 	fast_regular_hadamard_radix4,
@@ -62,6 +68,7 @@ __all__ = [
 	"fused_quantize_int8_rowwise",
 	"fused_rmsnorm_adaln_convrot_rht_quant_int8",
 	"fused_swiglu_convrot_rht_quant_int8",
+	"get_xpu_bridge_config",
 	"is_sycl_ext_available",
 	"is_xpu_available",
 	"krea2_step_roofline",
@@ -77,5 +84,8 @@ __all__ = [
 	"quantize_int8_convrot_weight_ref",
 	"quantize_int8_rowwise_ref",
 	"query_host_memory",
+	"register_comfy_kitchen_backend",
+	"reset_sycl_ext_cache",
+	"unregister_comfy_kitchen_backend",
 	"w8a8_convrot_linear_ref",
 ]

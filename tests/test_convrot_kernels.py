@@ -689,3 +689,119 @@ def test_root_init_spec_from_file_location_without_sys_path(monkeypatch) -> None
 	spec.loader.exec_module(mod)
 	assert repo_root in sys.path
 	assert hasattr(mod, "NODE_CLASS_MAPPINGS")
+
+
+def test_comfy_bridge_env_controls_scope_and_probe_no_duplicate_patch(monkeypatch) -> None:
+	"""Verify low-coupling controls: KREA2_XPU_ENABLE, KREA2_XPU_SCOPE, KREA2_XPU_BACKEND, and probe-before-patch."""
+	import sys
+	import types
+
+	from krea2_intel_xpu.comfy_bridge import (
+		_check_int8_linear_supported,
+		_check_rms_modulated_supported,
+		get_xpu_bridge_config,
+		patch_comfyui_xpu_int8,
+	)
+	from krea2_intel_xpu.sycl_ext import is_sycl_ext_available, load_sycl_ext
+
+	# 1. KREA2_XPU_BACKEND=triton forces load_sycl_ext() -> None cleanly
+	monkeypatch.setenv("KREA2_XPU_BACKEND", "triton")
+	assert load_sycl_ext() is None
+	assert not is_sycl_ext_available()
+	monkeypatch.delenv("KREA2_XPU_BACKEND", raising=False)
+
+	# 2. KREA2_XPU_ENABLE=0 disables everything cleanly
+	monkeypatch.setenv("KREA2_XPU_ENABLE", "0")
+	assert get_xpu_bridge_config()["enabled"] is False
+	st = patch_comfyui_xpu_int8()
+	assert st == {"model_management": False, "int8_layout": False, "kitchen_registry": False}
+	ok, _, _ = _check_int8_linear_supported({"x": torch.randn(4, 256), "weight": torch.zeros(256, 256, dtype=torch.int8)})
+	assert not ok
+	monkeypatch.setenv("KREA2_XPU_ENABLE", "1")
+
+	# 3. KREA2_XPU_SCOPE=all vs krea2 + unsupported input_act/extra kwargs rejection
+	x_small = torch.randn(4, 512, dtype=torch.bfloat16)
+	w_small = torch.zeros(512, 512, dtype=torch.int8)
+	x_krea = torch.randn(4, 6144, dtype=torch.bfloat16)
+	w_krea = torch.zeros(1536, 6144, dtype=torch.int8)
+
+	monkeypatch.setenv("KREA2_XPU_SCOPE", "all")
+	assert _check_int8_linear_supported({"x": x_small, "weight": w_small, "convrot": False})[0]
+	assert not _check_int8_linear_supported({"x": x_small, "weight": w_small, "input_act": "situ"})[0]
+	assert not _check_int8_linear_supported({"x": x_small, "weight": w_small, "weight_tiled": True})[0]
+	assert not _check_int8_linear_supported({"x": x_small, "weight": w_small, "convrot": True, "convrot_groupsize": 128})[0]
+	assert not _check_rms_modulated_supported(
+		{"x": x_small, "weight": w_small, "modulation_scale": torch.zeros(2, 512)}
+	)[0]
+
+	monkeypatch.setenv("KREA2_XPU_SCOPE", "krea2")
+	assert not _check_int8_linear_supported({"x": x_small, "weight": w_small, "convrot": True})[0]
+	assert not _check_int8_linear_supported({"x": x_krea, "weight": w_krea, "convrot": False})[0]
+	assert _check_int8_linear_supported({"x": x_krea, "weight": w_krea, "convrot": True, "convrot_groupsize": 256})[0]
+	monkeypatch.delenv("KREA2_XPU_SCOPE", raising=False)
+
+	# 4. Probe-before-patch: if comfy.model_management already returns True on XPU, do NOT monkeypatch it
+	fake_comfy = types.ModuleType("comfy")
+	fake_mm = types.ModuleType("comfy.model_management")
+	orig_fn = lambda device=None: True
+	fake_mm.supports_int8_compute = orig_fn
+	fake_comfy.model_management = fake_mm
+	monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+	monkeypatch.setitem(sys.modules, "comfy.model_management", fake_mm)
+	monkeypatch.setenv("KREA2_XPU_PATCH_COMFY_CORE", "auto")
+	st_probe = patch_comfyui_xpu_int8()
+	if _detect_accel_device() == "xpu":
+		assert st_probe["model_management"] is False
+		assert fake_mm.supports_int8_compute is orig_fn
+
+
+def test_comfy_bridge_fused_swiglu_rms_norm_and_rms_modulated_parity() -> None:
+	"""Verify comfy_bridge int8_linear (swiglu, rms_norm, scalar scale, residual) and int8_linear_rms_modulated (+1 contract)."""
+	from krea2_intel_xpu.comfy_bridge import _build_kitchen_backend_module
+
+	dev = _detect_accel_device() or "cpu"
+	mod = _build_kitchen_backend_module()
+	torch.manual_seed(77)
+
+	# 1. int8_linear with input_act="swiglu" + convrot=True + residual/residual_scale
+	m, k, n = 16, 256, 128
+	gu = torch.randn(1, m, 2 * k, device=dev, dtype=torch.bfloat16) * 0.4
+	w_fp = torch.randn(n, k, device=dev, dtype=torch.float32) * 0.05
+	qw, ws = quantize_int8_convrot_weight_ref(w_fp, group_size=256)
+	res = torch.randn(1, m, n, device=dev, dtype=torch.bfloat16) * 0.2
+	res_scale = torch.randn(n, device=dev, dtype=torch.float32) * 0.3
+
+	out_swiglu = mod.int8_linear(
+		gu, qw, ws, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=256,
+		input_act="swiglu", residual=res, residual_scale=res_scale,
+	)
+	g, u = gu.chunk(2, dim=-1)
+	act_ref = torch.nn.functional.silu(g.float()) * u.float()
+	ref_swiglu = res.float() + res_scale.view(1, 1, -1) * w8a8_convrot_linear_ref(
+		act_ref, qw, ws, convrot_groupsize=256, out_dtype=torch.float32
+	)
+	cos_swiglu = torch.nn.functional.cosine_similarity(out_swiglu.float().flatten(), ref_swiglu.flatten(), dim=0).item()
+	assert cos_swiglu > 0.999, f"swiglu parity too low: {cos_swiglu}"
+
+	# 2. int8_linear with input_act="rms_norm" + scalar weight_scale
+	x = torch.randn(1, m, k, device=dev, dtype=torch.bfloat16) * 0.5
+	nw = (1.0 + torch.randn(k, device=dev, dtype=torch.bfloat16) * 0.1)
+	w_scale_scalar = torch.tensor(0.002, device=dev, dtype=torch.float32)
+	out_rms = mod.int8_linear(
+		x, qw, w_scale_scalar, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=256,
+		input_act="rms_norm", input_act_weight=nw, input_act_eps=1e-6,
+	)
+	x_norm = torch.nn.functional.rms_norm(x.float(), (k,), weight=nw.float(), eps=1e-6)
+	ref_rms = w8a8_convrot_linear_ref(x_norm, qw, w_scale_scalar, convrot_groupsize=256, out_dtype=torch.float32)
+	cos_rms = torch.nn.functional.cosine_similarity(out_rms.float().flatten(), ref_rms.flatten(), dim=0).item()
+	assert cos_rms > 0.999, f"rms_norm parity too low: {cos_rms}"
+
+	# 3. int8_linear_rms_modulated matches comfy_kitchen contract: rms_norm(x, nw, eps) * (1.0 + mod_scale)
+	mod_scale = torch.randn(k, device=dev, dtype=torch.bfloat16) * 0.25
+	out_mod = mod.int8_linear_rms_modulated(
+		x, nw, 1e-6, mod_scale, qw, ws, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=256
+	)
+	x_mod_ref = x_norm * (1.0 + mod_scale.float().view(1, 1, -1))
+	ref_mod = w8a8_convrot_linear_ref(x_mod_ref, qw, ws, convrot_groupsize=256, out_dtype=torch.float32)
+	cos_mod = torch.nn.functional.cosine_similarity(out_mod.float().flatten(), ref_mod.flatten(), dim=0).item()
+	assert cos_mod > 0.999, f"int8_linear_rms_modulated (+1.0) parity too low: {cos_mod}"

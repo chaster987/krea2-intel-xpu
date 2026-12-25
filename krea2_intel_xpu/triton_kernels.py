@@ -1113,16 +1113,19 @@ def _hybrid_xpu_gemm_epilogue(
 	n_out = qweight.shape[1] if weight_is_nn else qweight.shape[0]
 	eff_ws = weight_scale
 	eff_res_scale = residual_scale
+	if eff_ws.numel() == 1 and x_q.device.type == "xpu":
+		eff_ws = eff_ws.to(device=x_q.device, dtype=torch.float32).reshape(1).expand(n_out)
 	if (
 		residual_scale is not None
 		and bias is None
-		and residual_scale.numel() == n_out
-		and weight_scale.numel() == n_out
+		and residual_scale.numel() in (1, n_out)
+		and eff_ws.numel() == n_out
 	):
-		eff_ws = weight_scale.to(device=x_q.device, dtype=torch.float32).reshape(-1) * residual_scale.to(
-			device=x_q.device, dtype=torch.float32
-		).reshape(-1)
+		rs_f = residual_scale.to(device=x_q.device, dtype=torch.float32).reshape(-1)
+		eff_ws = eff_ws.to(device=x_q.device, dtype=torch.float32).reshape(-1) * rs_f
 		eff_res_scale = None
+	elif eff_res_scale is not None and eff_res_scale.numel() == 1:
+		eff_res_scale = eff_res_scale.to(device=x_q.device, dtype=torch.float32).reshape(1).expand(n_out)
 
 	if (
 		use_triton

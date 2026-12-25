@@ -1,6 +1,6 @@
 # krea2-intel-xpu
 
-**High-Performance W8A8 INT8 ConvRot Acceleration Framework for Krea 2 on Intel Arc XPU (Xe3 / Xe2) & NVIDIA CUDA.**
+**High-Performance W8A8 INT8 & ConvRot Acceleration Backend for Intel Arc XPU (Xe3 / Xe2) & NVIDIA CUDA — Standalone Krea 2 12B UMA Engine + Low-Coupling `comfy-kitchen` XPU Backend.**
 
 Built directly on top of the open-source ComfyUI / Intel XPU community ecosystem:
 - [Comfy-Org/ComfyUI](https://github.com/Comfy-Org/ComfyUI) (`comfy/quant_ops.py`, PR `#18636`)
@@ -27,7 +27,7 @@ Tested on **real Krea 2 12B MMDiT shapes** (28 blocks × 8 layers = **224 INT8 C
 
 *\*Paired back-to-back BF16 vs Hybrid v5 timings above match [`benchmarks/b390_v5_hybrid_scaling_curve.json`](benchmarks/b390_v5_hybrid_scaling_curve.json) directly (T4 columns from `benchmarks/t4_v4_scaling_curve.json`; B390 v4 from `benchmarks/b390_v4_scaling_curve.json`). In cool standalone runs ([`benchmarks/b390_hybrid_v5_smoke.json`](benchmarks/b390_hybrid_v5_smoke.json)), Hybrid v5 reached **`309.4 ms` (`80.5 Eff TOPS`, 2.23× vs T4)** at `M=1024` and **`1317.3 ms` (`75.6 Eff TOPS`, 2.07× vs T4)** at `M=4096`.*
 
-> All **26 / 26 pytest** checks pass on real Windows 11 Intel Arc B390 (`torch 2.16.0+xpu` + `triton-xpu 3.9.1` + native `_krea2_xpu_sycl.pyd`), including full `Krea2FusedMMDiTBlock`, fused SYCL 3-axis RoPE/QK-Norm, `Krea2UMAEngine` streaming + dynamic rebalance, and **`cos = 0.999896`** end-to-end full-block parity on **real trained Krea 2 Block 0 weights**.
+> All **30 / 30 pytest** checks pass on real Windows 11 Intel Arc B390 (`torch 2.16.0+xpu` + `triton-xpu 3.9.1` + native `_krea2_xpu_sycl.pyd`), including full `Krea2FusedMMDiTBlock`, fused SYCL 3-axis RoPE/QK-Norm, `Krea2UMAEngine` streaming + dynamic rebalance, live `comfy_kitchen` v0.2.45 low-coupling dispatch & fallback parity, and **`cos = 0.999896`** end-to-end full-block parity on **real trained Krea 2 Block 0 weights**.
 
 ### 2. Real End-to-End `1536×1024` Text-to-Image on Intel Arc B390 (32 GB Unified Memory)
 
@@ -133,8 +133,21 @@ python scripts\bench_krea2_xpu.py --tokens 64,256,512,1024,2048,4096
 
 > **Windows 11 Tip**: Load VS 2022 `vcvars64.bat` (`cl.exe` for Triton-XPU) and do **not** run Intel oneAPI `setvars.bat` in the same PyTorch shell (avoids SYCL runtime DLL version clashes between oneAPI and PyTorch's bundled SYCL runtime). `scripts/activate_xpu_env.cmd` handles this automatically.
 
-### Optional ComfyUI Integration
-Copy or symlink this repo into `ComfyUI/custom_nodes/krea2-intel-xpu` (no `COMFY_KITCHEN_ENABLE_TRITON_WINDOWS=1` needed — `comfy_bridge.py` registers a dedicated `"xpu_krea2"` backend at the top of `comfy_kitchen.registry` and routes directly to our SYCL+oneDNN / Triton-XPU kernels).
+### Optional ComfyUI / `comfy-kitchen` Integration (General XPU INT8 Backend)
+Copy or symlink this repo into `ComfyUI/custom_nodes/krea2-intel-xpu` (no `COMFY_KITCHEN_ENABLE_TRITON_WINDOWS=1` needed), **or** install as a standalone library (`pip install -e . --no-build-isolation`) and call `register_comfy_kitchen_backend()` / `unregister_comfy_kitchen_backend()` directly with zero `custom_nodes` hijacking.
+
+- **Version-resilient & low-coupling**: registers `"xpu_krea2"` via `comfy_kitchen.registry` with dynamic `FunctionConstraints.call_rules` and automatic fallback to the next backend (`OmniXPU` / `triton` / `eager`) on unsupported activations (`situ`, etc.), unknown kwargs, or runtime errors. In default `auto` mode, probes `supports_int8_compute()` / `supports_fast_matmul()` before patching and skips core hooks if ComfyUI or `ComfyUI-OmniXPU` already enabled XPU INT8.
+- **Native fused activations in ComfyUI**: accelerates `int8_linear` (per-channel & scalar tensor-wise scales), `input_act="swiglu"` (zero-copy strided SYCL `swiglu_rht256_quant`), `input_act="rms_norm"` (single-launch SYCL `rmsnorm_adaln_rht256_quant`), `input_act="gelu_tanh"`, `residual + residual_scale`, and `int8_linear_rms_modulated`.
+
+#### Runtime Environment Switches (`KREA2_XPU_*`)
+
+| Variable | Values (Default) | Effect |
+| :--- | :---: | :--- |
+| `KREA2_XPU_ENABLE` | `1` / `0` (`1`) | Master kill-switch to disable all ComfyUI / `comfy_kitchen` integration without removing the folder |
+| `KREA2_XPU_SCOPE` | `all` / `krea2` (`all`) | `all`: general Intel XPU INT8/ConvRot acceleration across ComfyUI; `krea2`: restrict to Krea 2 / Qwen3-VL ConvRot shapes |
+| `KREA2_XPU_BACKEND` | `auto` / `sycl` / `triton` (`auto`) | Force `triton` for A/B benchmarking without deleting `_krea2_xpu_sycl.pyd` |
+| `KREA2_XPU_PATCH_COMFY_CORE` | `auto` / `0` / `1` (`auto`) | `auto`: probe-first (no duplicate monkeypatches); `0`: pure `comfy_kitchen.registry` only |
+| `KREA2_XPU_ONEDNN_DIR` | path (optional) | Custom Intel oneDNN DLL directory (auto-detects `DNNLROOT` & oneAPI `dnnl\latest`) |
 
 > **Discrete Intel Arc GPUs (e.g., Arc B580 12 GB) + `ComfyUI-OmniXPU` Coexistence**:
 > In ComfyUI plugin mode, `comfy_bridge.py` only accelerates INT8 compute ops and does **not** replace ComfyUI's VRAM/offload manager (our `Krea2UMAEngine` is for standalone UMA sessions). Because Krea 2 Turbo INT8 is `12.57 GB`, do **not** set `OMNIXPU_ENABLE=0` on 12 GB cards (that disables `aimdo xpu` and falls back to slow native `lowvram`). Instead, keep `OMNIXPU_ENABLE=1` for `aimdo xpu` memory management and only toggle off overlapping OmniXPU operator flags when benchmarking/testing `krea2-intel-xpu`:
