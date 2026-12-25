@@ -145,7 +145,7 @@ Copy or symlink this repo into `ComfyUI/custom_nodes/krea2-intel-xpu` (no `COMFY
 | :--- | :---: | :--- |
 | `KREA2_XPU_ENABLE` | `1` / `0` (`1`) | Master kill-switch to disable all ComfyUI / `comfy_kitchen` integration without removing the folder |
 | `KREA2_XPU_SCOPE` | `all` / `krea2` (`all`) | `all`: general Intel XPU INT8/ConvRot acceleration across ComfyUI; `krea2`: restrict to Krea 2 / Qwen3-VL ConvRot shapes |
-| `KREA2_XPU_BACKEND` | `auto` / `sycl` / `triton` (`auto`) | Force `triton` for A/B benchmarking without deleting `_krea2_xpu_sycl.pyd` |
+| `KREA2_XPU_BACKEND` | `auto` / `sycl` / `sycl_only` / `triton` (`auto`) | `sycl_only` declines dispatch if `.pyd` fails to load (prevents silent fallback to slower Triton over OmniXPU); `triton` forces Triton-XPU for A/B benchmarking |
 | `KREA2_XPU_PATCH_COMFY_CORE` | `auto` / `0` / `1` (`auto`) | `auto`: probe-first (no duplicate monkeypatches); `0`: pure `comfy_kitchen.registry` only |
 | `KREA2_XPU_ONEDNN_DIR` | path (optional) | Custom Intel oneDNN DLL directory (auto-detects `DNNLROOT` & oneAPI `dnnl\latest`) |
 

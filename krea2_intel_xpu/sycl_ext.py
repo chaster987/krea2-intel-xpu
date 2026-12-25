@@ -53,7 +53,9 @@ def load_sycl_ext() -> Any | None:
 	Honors `KREA2_XPU_BACKEND`:
 	- `auto` (default): use native SYCL+oneDNN extension if available, else Triton-XPU fallback.
 	- `triton` / `0` / `none`: skip loading `.pyd` and force Triton-XPU / PyTorch XPU fallback.
-	- `sycl`: require native SYCL+oneDNN extension (logs a warning if unavailable).
+	- `sycl`: prefer native SYCL+oneDNN (logs a warning if unavailable, falls back to Triton-XPU).
+	- `sycl_only`: require native SYCL+oneDNN; if unavailable, `comfy_bridge` declines dispatch so
+	  ComfyUI never silently regresses to Triton-XPU over another backend (e.g. OmniXPU).
 	"""
 	global _EXT, _TRIED
 	backend_pref = os.environ.get("KREA2_XPU_BACKEND", "auto").strip().lower()
@@ -71,10 +73,10 @@ def load_sycl_ext() -> Any | None:
 		_EXT = _krea2_xpu_sycl
 		logger.info("[krea2-intel-xpu] Loaded native SYCL 2020 + Intel oneDNN XPU extension!")
 	except Exception as exc:
-		if backend_pref == "sycl":
+		if backend_pref in ("sycl", "sycl_only"):
 			logger.warning(
-				"[krea2-intel-xpu] KREA2_XPU_BACKEND=sycl requested, but `_krea2_xpu_sycl` failed to load (%s); "
-				"falling back to Triton-XPU.",
+				"[krea2-intel-xpu] KREA2_XPU_BACKEND=%s requested, but `_krea2_xpu_sycl` failed to load (%s).",
+				backend_pref,
 				exc,
 			)
 		else:

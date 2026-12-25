@@ -133,10 +133,16 @@ def _matches_scope(
 	return False
 
 
+def _sycl_only_blocked() -> bool:
+	return os.environ.get("KREA2_XPU_BACKEND", "auto").strip().lower() == "sycl_only" and not is_sycl_ext_available()
+
+
 def _check_int8_linear_supported(kwargs: Mapping[str, Any]) -> tuple[bool, str, str]:
 	"""Validate whether our XPU backend supports this `int8_linear` call cleanly."""
 	if not _env_flag("KREA2_XPU_ENABLE", True):
 		return False, "__backend__", "disabled via KREA2_XPU_ENABLE=0"
+	if _sycl_only_blocked():
+		return False, "__backend__", "KREA2_XPU_BACKEND=sycl_only but _krea2_xpu_sycl is unavailable"
 
 	for k, v in kwargs.items():
 		if k not in _KNOWN_INT8_LINEAR_KWARGS and v is not None and v is not False:
@@ -187,6 +193,8 @@ def _check_int8_linear_supported(kwargs: Mapping[str, Any]) -> tuple[bool, str, 
 def _check_rms_modulated_supported(kwargs: Mapping[str, Any]) -> tuple[bool, str, str]:
 	if not _env_flag("KREA2_XPU_ENABLE", True):
 		return False, "__backend__", "disabled via KREA2_XPU_ENABLE=0"
+	if _sycl_only_blocked():
+		return False, "__backend__", "KREA2_XPU_BACKEND=sycl_only but _krea2_xpu_sycl is unavailable"
 
 	for k, v in kwargs.items():
 		if k not in _KNOWN_RMS_MOD_KWARGS and v is not None and v is not False:
@@ -222,6 +230,8 @@ def _check_rms_modulated_supported(kwargs: Mapping[str, Any]) -> tuple[bool, str
 def _check_quant_supported(kwargs: Mapping[str, Any], *, require_group_256: bool = False) -> tuple[bool, str, str]:
 	if not _env_flag("KREA2_XPU_ENABLE", True):
 		return False, "__backend__", "disabled via KREA2_XPU_ENABLE=0"
+	if _sycl_only_blocked():
+		return False, "__backend__", "KREA2_XPU_BACKEND=sycl_only but _krea2_xpu_sycl is unavailable"
 	sr = kwargs.get("stochastic_rounding", 0)
 	if sr is not None and sr > 0:
 		return False, "stochastic_rounding", "stochastic rounding handled by fallback backend"
@@ -559,6 +569,12 @@ def register_comfy_kitchen_backend(*, enable_cuda: bool = False, prepend_priorit
 	Can be called directly by standalone applications or companion plugins (e.g. `ComfyUI-OmniXPU`).
 	"""
 	if not _env_flag("KREA2_XPU_ENABLE", True):
+		return False
+	if _sycl_only_blocked():
+		logger.warning(
+			"[krea2-intel-xpu] KREA2_XPU_BACKEND=sycl_only: `_krea2_xpu_sycl` not available; "
+			"skipping comfy_kitchen.registry registration so ComfyUI keeps its baseline backend."
+		)
 		return False
 	try:
 		from comfy_kitchen.registry import registry  # type: ignore[import-not-found]

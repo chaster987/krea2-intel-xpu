@@ -704,10 +704,13 @@ def test_comfy_bridge_env_controls_scope_and_probe_no_duplicate_patch(monkeypatc
 	)
 	from krea2_intel_xpu.sycl_ext import is_sycl_ext_available, load_sycl_ext
 
-	# 1. KREA2_XPU_BACKEND=triton forces load_sycl_ext() -> None cleanly
+	# 1. KREA2_XPU_BACKEND=triton forces load_sycl_ext() -> None cleanly; sycl_only declines when ext absent
 	monkeypatch.setenv("KREA2_XPU_BACKEND", "triton")
 	assert load_sycl_ext() is None
 	assert not is_sycl_ext_available()
+	monkeypatch.setenv("KREA2_XPU_BACKEND", "sycl_only")
+	monkeypatch.setattr("krea2_intel_xpu.comfy_bridge.is_sycl_ext_available", lambda: False)
+	assert not _check_int8_linear_supported({"x": torch.randn(4, 256), "weight": torch.zeros(256, 256, dtype=torch.int8)})[0]
 	monkeypatch.delenv("KREA2_XPU_BACKEND", raising=False)
 
 	# 2. KREA2_XPU_ENABLE=0 disables everything cleanly
