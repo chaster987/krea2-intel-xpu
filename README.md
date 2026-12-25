@@ -134,7 +134,21 @@ python scripts\bench_krea2_xpu.py --tokens 64,256,512,1024,2048,4096
 > **Windows 11 Tip**: Load VS 2022 `vcvars64.bat` (`cl.exe` for Triton-XPU) and do **not** run Intel oneAPI `setvars.bat` in the same PyTorch shell (avoids SYCL runtime DLL version clashes between oneAPI and PyTorch's bundled SYCL runtime). `scripts/activate_xpu_env.cmd` handles this automatically.
 
 ### Optional ComfyUI Integration
-Copy or symlink this repo into `ComfyUI/custom_nodes/krea2-intel-xpu` and launch ComfyUI with `--enable-triton-backend`.
+Copy or symlink this repo into `ComfyUI/custom_nodes/krea2-intel-xpu` (no `COMFY_KITCHEN_ENABLE_TRITON_WINDOWS=1` needed — `comfy_bridge.py` registers a dedicated `"xpu_krea2"` backend at the top of `comfy_kitchen.registry` and routes directly to our SYCL+oneDNN / Triton-XPU kernels).
+
+> **Discrete Intel Arc GPUs (e.g., Arc B580 12 GB) + `ComfyUI-OmniXPU` Coexistence**:
+> In ComfyUI plugin mode, `comfy_bridge.py` only accelerates INT8 compute ops and does **not** replace ComfyUI's VRAM/offload manager (our `Krea2UMAEngine` is for standalone UMA sessions). Because Krea 2 Turbo INT8 is `12.57 GB`, do **not** set `OMNIXPU_ENABLE=0` on 12 GB cards (that disables `aimdo xpu` and falls back to slow native `lowvram`). Instead, keep `OMNIXPU_ENABLE=1` for `aimdo xpu` memory management and only toggle off overlapping OmniXPU operator flags when benchmarking/testing `krea2-intel-xpu`:
+> ```cmd
+> set OMNIXPU_ENABLE=1
+> set OMNIXPU_ATTENTION=0
+> set OMNIXPU_NORM=0
+> set OMNIXPU_ROTARY=0
+> set OMNIXPU_FP8_GEMM=0
+> set OMNIXPU_INT8_FFN=0
+> set OMNIXPU_KREA2_RMSNORM=0
+> set OMNIXPU_KREA2_SWIGLU=0
+> ```
+> *(For non-Xe3 cards such as Arc B580, rebuild the native SYCL extension with `set KREA2_AOT_DEVICE=bmg-g21` and `scripts\build_sycl_ext_win.cmd`, or run without `_krea2_xpu_sycl.pyd` to use the built-in Triton-XPU v4 fallback.)*
 
 ### Real Text-to-Image CLI (`scripts/generate_krea2_b390.py`)
 Activate the environment first so `KREA2_CACHE_DIR` is consistent across downloads and inference, download the weights (`--mode te` also fetches `qwen3vl_tokenizer/{tokenizer.json,tokenizer_config.json,config.json}`), then run:
