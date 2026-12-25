@@ -101,7 +101,7 @@ class Session:
         arr = ((img[0].float().clamp(-1,1)+1)*127.5).permute(1,2,0).cpu().numpy().astype('uint8')
         path = ROOT/'session'/f'{time.time_ns()}_{seed}.png'
         path.parent.mkdir(exist_ok=True)
-        Image.fromarray(arr).save(path)
+        Image.fromarray(arr).save(path, compress_level=1)
         end = time.perf_counter()
         print(f"decode+save={end-sampled:.3f}s request={end-start:.3f}s elapsed={end-START:.3f}s {path}")
 

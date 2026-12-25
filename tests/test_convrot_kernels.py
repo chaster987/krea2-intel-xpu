@@ -808,3 +808,117 @@ def test_comfy_bridge_fused_swiglu_rms_norm_and_rms_modulated_parity() -> None:
 	ref_mod = w8a8_convrot_linear_ref(x_mod_ref, qw, ws, convrot_groupsize=256, out_dtype=torch.float32)
 	cos_mod = torch.nn.functional.cosine_similarity(out_mod.float().flatten(), ref_mod.flatten(), dim=0).item()
 	assert cos_mod > 0.999, f"int8_linear_rms_modulated (+1.0) parity too low: {cos_mod}"
+
+
+def test_sage_attention_cpu_fallback_and_env_toggle(monkeypatch) -> None:
+	"""Verify KREA2_XPU_SAGE_ATTN env toggle, CPU SDPA fallback, and Block-0 QK-Norm outlier guard."""
+	from krea2_intel_xpu.sage_attn_xpu import is_sage_attn_enabled, sage_attention_xpu
+
+	monkeypatch.setenv("KREA2_XPU_SAGE_ATTN", "0")
+	assert not is_sage_attn_enabled()
+	monkeypatch.delenv("KREA2_XPU_SAGE_ATTN", raising=False)
+
+	torch.manual_seed(91)
+	q = torch.randn(1, 8, 64, 128, dtype=torch.bfloat16)
+	k = torch.randn(1, 2, 64, 128, dtype=torch.bfloat16)
+	v = torch.randn(1, 2, 64, 128, dtype=torch.bfloat16)
+	ref = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+	got = sage_attention_xpu(q, k, v, enable_gqa=True)
+	torch.testing.assert_close(got, ref)
+
+	# Verify Block-0 QK-Norm outlier guard (>12.0 disables Sage on that block only)
+	wq, wsq = quantize_int8_convrot_weight_ref(torch.randn(256, 256) * 0.03, group_size=256)
+	blk_safe = Krea2FusedMMDiTBlock(
+		Krea2FusedQKVGateProj(wq, wsq, wq, wsq, wq, wsq, wq, wsq),
+		Krea2INT8ConvRotLinear(wq, wsq),
+		Krea2FusedSwiGLUMLP(wq, wsq, wq, wsq, wq, wsq),
+		num_heads=2, num_kv_heads=2, head_dim=128,
+		qnorm_w=torch.ones(128) * 1.8, knorm_w=torch.ones(128) * 1.8,
+	)
+	blk_outlier = Krea2FusedMMDiTBlock(
+		Krea2FusedQKVGateProj(wq, wsq, wq, wsq, wq, wsq, wq, wsq),
+		Krea2INT8ConvRotLinear(wq, wsq),
+		Krea2FusedSwiGLUMLP(wq, wsq, wq, wsq, wq, wsq),
+		num_heads=2, num_kv_heads=2, head_dim=128,
+		qnorm_w=torch.ones(128) * 52.84, knorm_w=torch.ones(128) * 52.84,
+	)
+	assert blk_safe._sage_safe is True
+	assert blk_outlier._sage_safe is False
+
+
+@pytest.mark.skipif(_detect_accel_device() != "xpu" or load_sycl_ext() is None, reason="Requires Intel XPU + SYCL ext")
+def test_v7_sycl_kernels_and_sage_attention_on_xpu() -> None:
+	"""Verify v6/v7 SYCL kernels (transpose_2d_i8, bmd->bhm bf16/fp16, sigmoid_gate_bhm,
+	head_rmsnorm_rope_quant_perblock_i8, quant_perblock_bhm_i8) and Triton-XPU SageAttention parity."""
+	from krea2_intel_xpu.krea2_model import krea2_embed_nd
+	from krea2_intel_xpu.modules import _apply_krea2_rope
+	from krea2_intel_xpu.sage_attn_xpu import is_sage_attn_enabled, sage_attention_prequant_xpu, sage_attention_xpu
+
+	dev = torch.device("xpu")
+	ext = load_sycl_ext()
+	assert ext is not None
+	torch.manual_seed(101)
+
+	# 1. 64x64 SLM & odd-shape 2D INT8 transpose (both allocating & in-place dst)
+	for shape in [(512, 1024), (137, 259)]:
+		a = torch.randint(-127, 127, shape, device=dev, dtype=torch.int8)
+		ref_t = a.t().contiguous()
+		assert torch.equal(ext.transpose_2d_i8(a), ref_t)
+		dst = torch.empty_like(ref_t)
+		ext.transpose_2d_i8(a, dst)
+		assert torch.equal(dst, ref_t)
+
+	# 2. Vectorized strided [B,M,H,128] -> [B,H,M,128] BF16 & FP16 transposes
+	buf = torch.randn(1, 64, 15360, device=dev, dtype=torch.bfloat16) * 0.5
+	v4 = buf[:, :, 7680:9216].view(1, 64, 12, 128)
+	assert torch.equal(ext.transpose_bmd_to_bhm_bf16(v4), v4.transpose(1, 2).contiguous())
+	assert torch.equal(ext.transpose_bmd_bf16_to_bhm_fp16(v4), v4.transpose(1, 2).half().contiguous())
+
+	# 3. Zero-copy 4D [B,H,M,128] Attention Gate + RHT256 matches 2D reference bit-exact
+	attn_bhm = torch.randn(1, 16, 48, 128, device=dev, dtype=torch.bfloat16) * 0.5
+	gate_bmd = buf[:, :48, :2048]
+	xq_bhm, xs_bhm = ext.sigmoid_gate_bhm_rht256_quant(gate_bmd, attn_bhm)
+	xq_2d, xs_2d = ext.sigmoid_gate_rht256_quant(gate_bmd.reshape(48, 2048), attn_bhm.transpose(1, 2).reshape(48, 2048))
+	torch.testing.assert_close(xs_bhm, xs_2d, rtol=1e-5, atol=1e-5)
+	assert (xq_bhm.to(torch.int16) - xq_2d.to(torch.int16)).abs().max().item() == 0
+
+	# 4. Fused SYCL QK-Norm + 3-Axis RoPE + Exact FP32 K-Mean Smooth + Per-Block INT8 Quant + SageAttention!
+	M = 537  # deliberate non-multiple of 32 & 64 to exercise tail path!
+	qkv = torch.randn(1, M, 15360, device=dev, dtype=torch.bfloat16) * 0.4
+	q4 = qkv[:, :, :6144].view(1, M, 48, 128)
+	k4 = qkv[:, :, 6144:7680].view(1, M, 12, 128)
+	v4_m = qkv[:, :, 7680:9216].view(1, M, 12, 128)
+	qnw = torch.ones(128, device=dev, dtype=torch.float32) * 1.3
+	knw = torch.ones(128, device=dev, dtype=torch.float32) * 1.1
+	ids = torch.zeros(1, M, 3, device=dev, dtype=torch.float32)
+	ids[0, :, 1] = torch.arange(M, device=dev) // 32
+	ids[0, :, 2] = torch.arange(M, device=dev) % 32
+	freqs = krea2_embed_nd(ids, headdim=128, theta=1000)
+
+	q_i8, q_s = ext.head_rmsnorm_rope_quant_perblock_i8(q4, qnw, 1e-5, 64, False, freqs)
+	k_i8, k_s = ext.head_rmsnorm_rope_quant_perblock_i8(k4, knw, 1e-5, 32, True, freqs)
+	v_fp16 = ext.transpose_bmd_bf16_to_bhm_fp16(v4_m)
+
+	qf = F.rms_norm(q4.float(), (128,), weight=qnw, eps=1e-5).transpose(1, 2)
+	kf = F.rms_norm(k4.float(), (128,), weight=knw, eps=1e-5).transpose(1, 2)
+	qf, kf = _apply_krea2_rope(qf, kf, freqs)
+	ref_sdpa = F.scaled_dot_product_attention(qf.bfloat16(), kf.bfloat16(), v4_m.transpose(1, 2).contiguous(), enable_gqa=True)
+
+	# Also verify standalone quant_perblock_bhm_i8
+	qb_i8, qb_s = ext.quant_perblock_bhm_i8(qf.bfloat16().contiguous(), 64, False)
+	assert qb_i8.shape == q_i8.shape and qb_s.shape == q_s.shape
+	assert (qb_i8.to(torch.int16) - q_i8.to(torch.int16)).abs().max().item() <= 2
+
+	if is_sage_attn_enabled():
+		out_preq = sage_attention_prequant_xpu(q_i8, k_i8, v_fp16, q_s, k_s, out_dtype=torch.bfloat16)
+		cos_preq = F.cosine_similarity(out_preq.float().flatten(), ref_sdpa.float().flatten(), dim=0).item()
+		assert cos_preq > 0.999, f"Fused SYCL + SageAttention GQA parity cos={cos_preq}"
+
+		# Batched MHA (B=2, M=512, H=8, Hkv=8) via drop-in sage_attention_xpu
+		qm = torch.randn(2, 8, 512, 128, device=dev, dtype=torch.bfloat16) * 0.4
+		km = torch.randn(2, 8, 512, 128, device=dev, dtype=torch.bfloat16) * 0.4
+		vm = torch.randn(2, 8, 512, 128, device=dev, dtype=torch.bfloat16) * 0.4
+		ref_mha = F.scaled_dot_product_attention(qm, km, vm)
+		got_mha = sage_attention_xpu(qm, km, vm, smooth_k=True)
+		cos_mha = F.cosine_similarity(got_mha.float().flatten(), ref_mha.float().flatten(), dim=0).item()
+		assert cos_mha > 0.999, f"Batched MHA sage_attention_xpu parity cos={cos_mha}"

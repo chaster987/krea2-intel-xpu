@@ -27,7 +27,7 @@ Tested on **real Krea 2 12B MMDiT shapes** (28 blocks × 8 layers = **224 INT8 C
 
 *\*Paired back-to-back BF16 vs Hybrid v5 timings above match [`benchmarks/b390_v5_hybrid_scaling_curve.json`](benchmarks/b390_v5_hybrid_scaling_curve.json) directly (T4 columns from `benchmarks/t4_v4_scaling_curve.json`; B390 v4 from `benchmarks/b390_v4_scaling_curve.json`). In cool standalone runs ([`benchmarks/b390_hybrid_v5_smoke.json`](benchmarks/b390_hybrid_v5_smoke.json)), Hybrid v5 reached **`309.4 ms` (`80.5 Eff TOPS`, 2.23× vs T4)** at `M=1024` and **`1317.3 ms` (`75.6 Eff TOPS`, 2.07× vs T4)** at `M=4096`.*
 
-> All **30 / 30 pytest** checks pass on real Windows 11 Intel Arc B390 (`torch 2.16.0+xpu` + `triton-xpu 3.9.1` + native `_krea2_xpu_sycl.pyd`), including full `Krea2FusedMMDiTBlock`, fused SYCL 3-axis RoPE/QK-Norm, `Krea2UMAEngine` streaming + dynamic rebalance, live `comfy_kitchen` v0.2.45 low-coupling dispatch & fallback parity, and **`cos = 0.999896`** end-to-end full-block parity on **real trained Krea 2 Block 0 weights**.
+> All **32 / 32 pytest** checks pass on real Windows 11 Intel Arc B390 (`torch 2.16.0+xpu` + `triton-xpu 3.9.1` + native `_krea2_xpu_sycl.pyd`), including full `Krea2FusedMMDiTBlock`, Triton-XPU Per-Block INT8 `SageAttention` + fused SYCL `QK-Norm+RoPE+FP32 K-Mean Smooth+INT8`, `64×64` SLM SYCL `int8` transpose, zero-copy 4D `sigmoid_gate_bhm`, `Krea2UMAEngine` streaming + dynamic rebalance, live `comfy_kitchen` v0.2.45 low-coupling dispatch & fallback parity, and **`cos = 0.999896`** end-to-end full-block parity on **real trained Krea 2 Block 0 weights**.
 
 ### 2. Real End-to-End `1536×1024` Text-to-Image on Intel Arc B390 (32 GB Unified Memory)
 
@@ -35,8 +35,20 @@ Measured end-to-end (`Qwen3-VL-4B INT8 ConvRot` → `Krea 2 12B INT8 ConvRot DiT
 
 | Workload (`1536×1024`, Real Prompts) | Cold First Image (incl. launch) | Warm Repeat (cached prompt) | Warm New Prompt | Resident Blocks | Verification |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **4-Step Turbo** (`Krea2-Session.cmd`, fox / teapot) | `36.17 s` | **`22.59 s`** | **`24.64 s`** | `20 → 16 / 28` | Deterministic per seed |
-| **6-Step Anime Key Visual** (`seed 682`, see [P1-B390.md](P1-B390.md)) | `48.29 s` | **`27.04 s`** (`25.86 s` sample) | — | `23 → 19 / 28` | Identical PNG SHA-256 (`53AAD39F…`) |
+| **v7 4-Step Turbo (Fused SYCL + Triton-XPU SageAttention + Block-0 Guard)** | — | **`15.37 s` best / `16.46 s` ABBA avg** (`3.28 s/it` steady) | — | `18 / 28` | **`cos = 0.999318`**, **`PSNR = 34.74 dB`**, `MAE = 2.80/255` vs exact BF16 SDPA |
+| **v6/v7 4-Step Turbo (Exact BF16 oneDNN SDPA + Zero-Copy SYCL)** | — | **`16.37 s` best / `17.42 s` ABBA avg** (`3.56 s/it` steady) | — | `18 / 28` | Exact BF16 attention baseline (`-5.17 s` vs v5!) |
+| **v5 4-Step Turbo** (`Krea2-Session.cmd`, baseline) | `36.17 s` | `22.59 s` | `24.64 s` | `20 → 16 / 28` | Deterministic per seed |
+| **v5 6-Step Anime Key Visual** (`seed 682`, see [P1-B390.md](P1-B390.md)) | `48.29 s` | `27.04 s` (`25.86 s` sample) | — | `23 → 19 / 28` | Identical PNG SHA-256 (`53AAD39F…`) |
+
+#### v7 Kernel-Level Breakthroughs on Intel Arc B390 (`Xe3`, Real Random Tensors — Zero CCS Compression Cheating)
+
+| Operator (`1536×1024`, `M=6232`, `H=48, Hkv=12, D=128`) | Baseline | **v7 Optimized (SYCL + Triton-XPU)** | Speedup / Throughput |
+| :--- | :---: | :---: | :---: |
+| **Per-Block INT8 `SageAttention` + Fused SYCL QK-Norm/RoPE/K-Smooth (`M=4096`)** | `16.87 ms` (BF16 prep + oneDNN SDPA) | **`10.16 ms`** (`8.18–8.81 ms` attn, **50.4 TFLOPs**!) | **1.66×–1.88×** (`cos=0.999996`) |
+| **Per-Block INT8 `SageAttention` + Fused SYCL QK-Norm/RoPE/K-Smooth (`M=6232`)** | `36.72 ms` (BF16 prep + oneDNN SDPA) | **`23.58 ms`** (`21.38 ms` attn, **44.0 TFLOPs**!) | **1.56×–1.85×** (`cos=0.999996`) |
+| **Zero-Copy 4D `sigmoid_gate_bhm_rht256_quant` (`[B,H,M,128]` direct)** | `4.32 ms` (transpose + gate + RHT) | **`2.13 ms`** (`-76 MB` peak VRAM!) | **2.03×** (`max_i8_diff = 0`) |
+| **`64×64` Bank-Conflict-Free SLM SYCL `transpose_2d_i8` (`6144×16384`)** | `7.69 ms` (`26.2 GB/s`, PyTorch XPU) | **`2.26 ms`** (**`89.0 GB/s`**) | **3.40×** (bit-exact `torch.equal`) |
+| **oneDNN `s8->bf16` GEMMs + Cached `dnnl::stream` (`M=6232`)** | — | **`104–107 TOPS`** / `120 TOPS` peak | **87–89%** of Arc B390 INT8 ceiling |
 
 ### 3. Real Trained 13.49 GB Weights (`krea2_turbo_int8_convrot.safetensors`, 878/878 Tensors) + Real `qwen_image_vae.safetensors`
 
@@ -55,8 +67,8 @@ Verified on real **Intel Arc B390** with `< 2.4 GB` peak GPU memory (reusing 1 r
 
 | Resolution (`M`) | Linear+Norm+SwiGLU (28b) | **Full MMDiT + 4:1 GQA FlashAttn (28b)** | **REAL 4-Step (112b) Sustained** | VAE Decode Proxy (`channels_last`) | **Total 4-Step + VAE** | Peak GPU Mem |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`512×512` (`1024`)** | `309.4 ms` (**80.5 TOPS**) | **`347.1 ms/step`** (`12.39 ms/blk`) | **`1.44 s`** (`361.0 ms/step`) | `7.8 ms` | **`1.45 s`** | `1.00 GB / 25.36 GB` |
-| **`1024×1024` (`4096`)** | `1317.3 ms` (**75.6 TOPS**) | **`1756.2 ms/step`** (`62.72 ms/blk`) | **`7.18 s`** (`1795.7 ms/step`) | `28.2 ms` | **`7.21 s`** | `2.38 GB / 25.36 GB` |
+| **`512×512` (`1024`)** | `326.3 ms` (**76.3 TOPS**) | **`349.1 ms/step`** (`12.47 ms/blk`) | **`1.44 s`** (`359.0 ms/step`) | `7.6 ms` | **`1.44 s`** | `1.00 GB / 25.36 GB` |
+| **`1024×1024` (`4096`)** | `1241.2 ms` (**80.2 TOPS**) | **`1567.7 ms/step`** (`55.99 ms/blk`) | **`6.47 s`** (`1617.5 ms/step`) | `31.4 ms` | **`6.50 s`** | `2.38 GB / 25.36 GB` |
 
 ### 5. Native SYCL 2020 (`2 KB Ping-Pong SLM`) + Intel oneDNN v3.11.2 (`ptl-h` Xe3 AOT, `M=1024`)
 
@@ -99,6 +111,7 @@ Verified on real **Intel Arc B390** with `< 2.4 GB` peak GPU memory (reusing 1 r
 | `krea2_intel_xpu/triton_kernels.py` | Atomic-free Split-K Kronecker-16×16, v4 `RMSNorm+AdaLN+ConvRot`, SwiGLU Mega-Kernel, tuned `16×256` INT32 Epilogue, weak-ref caches |
 | `krea2_intel_xpu/runtime.py` | `probe_device()` + per-shape `prefer_tn_for_shape()` auto-layout selector |
 | `krea2_intel_xpu/modules.py` | High-level `Krea2INT8ConvRotLinear`, `Krea2FusedQKVGateProj`, `Krea2FusedSwiGLUMLP`, `Krea2FusedMMDiTBlock` (with 4:1 GQA FlashAttention) |
+| `krea2_intel_xpu/sage_attn_xpu.py` | Intel Xe2/Xe3 Triton-XPU Per-Block INT8 `SageAttention` (`tl.make_tensor_descriptor` + `grf_mode="256"`, **44–50.4 TFLOPs**, `1.56×–1.88×` vs Intel oneDNN SDPA) |
 | `krea2_intel_xpu/sycl_ext.py` | Zero-conflict Windows DLL loader for native `_krea2_xpu_sycl.pyd` (keeps PyTorch's bundled `sycl9.dll`) |
 | `krea2_intel_xpu/loader.py` | Windows 11 UMA `FastPinnedSafetensorsReader` (`52.5 GB/s` DMA) + `Krea2UMAEngine` dual-handle prefetch & dynamic resident rebalance |
 | `krea2_intel_xpu/krea2_model.py` | Full 878-tensor `Krea2SingleStreamDiT` + Turbo FlowMatch sampler |
@@ -148,6 +161,8 @@ Copy or symlink this repo into `ComfyUI/custom_nodes/krea2-intel-xpu` (no `COMFY
 | `KREA2_XPU_BACKEND` | `auto` / `sycl` / `sycl_only` / `triton` (`auto`) | `sycl_only` declines dispatch if `.pyd` fails to load (prevents silent fallback to slower Triton over OmniXPU); `triton` forces Triton-XPU for A/B benchmarking |
 | `KREA2_XPU_PATCH_COMFY_CORE` | `auto` / `0` / `1` (`auto`) | `auto`: probe-first (no duplicate monkeypatches); `0`: pure `comfy_kitchen.registry` only |
 | `KREA2_XPU_ONEDNN_DIR` | path (optional) | Custom Intel oneDNN DLL directory (auto-detects `DNNLROOT` & oneAPI `dnnl\latest`) |
+| `KREA2_XPU_SAGE_ATTN` | `auto` / `1` / `0` (`auto`) | Enable/disable Triton-XPU Per-Block INT8 `SageAttention` (auto-protects extreme QK-Norm outlier layers such as Krea 2 Block 0; `PSNR = 34.74 dB`) |
+| `KREA2_XPU_TILE_MLP` | `auto` / `1` / `0` (`auto`) | Tile position-wise MLP when `seq_len > 4096` to bound transient VRAM on 32 GB UMA laptops; set `0` on `>32 GB` systems |
 
 > **Discrete Intel Arc GPUs (e.g., Arc B580 12 GB) + `ComfyUI-OmniXPU` Coexistence**:
 > In ComfyUI plugin mode, `comfy_bridge.py` only accelerates INT8 compute ops and does **not** replace ComfyUI's VRAM/offload manager (our `Krea2UMAEngine` is for standalone UMA sessions). Because Krea 2 Turbo INT8 is `12.57 GB`, do **not** set `OMNIXPU_ENABLE=0` on 12 GB cards (that disables `aimdo xpu` and falls back to slow native `lowvram`). Instead, keep `OMNIXPU_ENABLE=1` for `aimdo xpu` memory management and only toggle off overlapping OmniXPU operator flags when benchmarking/testing `krea2-intel-xpu`:

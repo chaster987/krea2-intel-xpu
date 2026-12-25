@@ -35,6 +35,7 @@ from krea2_intel_xpu.modules import (
 	Krea2FusedSwiGLUMLP,
 	Krea2INT8ConvRotLinear,
 )
+from krea2_intel_xpu.sycl_ext import load_sycl_ext
 
 _ST_DTYPE_MAP: dict[str, tuple[torch.dtype, int]] = {
 	"I8": (torch.int8, 1),
@@ -255,14 +256,21 @@ def load_real_krea2_block_pinned(
 		ws_c = reader.read_cpu_small(f"{p}.{k_name}.weight_scale").reshape(-1).to(torch.float32)
 		ws_gu[idx_g * h_dim : (idx_g + 1) * h_dim].copy_(ws_c)
 
-	# 4. MLP down [6144, 16384]: pinned DMA to scratch -> 1.5ms GPU transpose -> NN [16384, 6144]
+	# 4. MLP down [6144, 16384]: pinned DMA to scratch -> 2ms SYCL SLM transpose -> NN [16384, 6144]
 	if pretranspose_mlp_down_nn:
+		ext = load_sycl_ext() if dev.type == "xpu" else None
 		if w_down_scratch is not None:
 			reader.read_to_device(f"{p}.mlp.down.weight", dev, dst=w_down_scratch)
-			wd_dev = w_down_scratch.t().contiguous()
+			if ext is not None and hasattr(ext, "transpose_2d_i8"):
+				wd_dev = ext.transpose_2d_i8(w_down_scratch)
+			else:
+				wd_dev = w_down_scratch.t().contiguous()
 		else:
 			wd_tmp = reader.read_to_device(f"{p}.mlp.down.weight", dev)
-			wd_dev = wd_tmp.t().contiguous()
+			if ext is not None and hasattr(ext, "transpose_2d_i8"):
+				wd_dev = ext.transpose_2d_i8(wd_tmp)
+			else:
+				wd_dev = wd_tmp.t().contiguous()
 			del wd_tmp
 	else:
 		wd_dev = reader.read_to_device(f"{p}.mlp.down.weight", dev)
@@ -282,14 +290,13 @@ def load_real_krea2_block_pinned(
 	mod_lin = reader.read_cpu_small(f"{p}.mod.lin").to(device=dev, dtype=out_dtype)
 	prenorm_w = (reader.read_cpu_small(f"{p}.prenorm.scale").to(torch.float32) + 1.0).to(device=dev, dtype=out_dtype)
 	postnorm_w = (reader.read_cpu_small(f"{p}.postnorm.scale").to(torch.float32) + 1.0).to(device=dev, dtype=out_dtype)
-	qnorm_w = (reader.read_cpu_small(f"{p}.attn.qknorm.qnorm.scale").to(torch.float32) + 1.0).to(
-		device=dev, dtype=torch.float32
-	)
-	knorm_w = (reader.read_cpu_small(f"{p}.attn.qknorm.knorm.scale").to(torch.float32) + 1.0).to(
-		device=dev, dtype=torch.float32
-	)
+	qnorm_cpu = reader.read_cpu_small(f"{p}.attn.qknorm.qnorm.scale").to(torch.float32) + 1.0
+	knorm_cpu = reader.read_cpu_small(f"{p}.attn.qknorm.knorm.scale").to(torch.float32) + 1.0
+	sage_safe = (float(qnorm_cpu.abs().max().item()) <= 12.0) and (float(knorm_cpu.abs().max().item()) <= 12.0)
+	qnorm_w = qnorm_cpu.to(device=dev, dtype=torch.float32)
+	knorm_w = knorm_cpu.to(device=dev, dtype=torch.float32)
 
-	return Krea2FusedMMDiTBlock(
+	blk = Krea2FusedMMDiTBlock(
 		qkvg_mod,
 		wo_mod,
 		mlp_mod,
@@ -303,6 +310,8 @@ def load_real_krea2_block_pinned(
 		qnorm_w=qnorm_w,
 		knorm_w=knorm_w,
 	)
+	blk._sage_safe = sage_safe
+	return blk
 
 
 def load_real_krea2_block_from_handle(
@@ -360,7 +369,10 @@ def load_real_krea2_block_from_handle(
 		w_gu, ws_gu, wd_dev, wsd_dev, w_down_is_nn=pretranspose_mlp_down_nn, convrot_groupsize=256, out_dtype=out_dtype
 	)
 
-	return Krea2FusedMMDiTBlock(
+	qnorm_cpu = sf.get_tensor(f"{p}.attn.qknorm.qnorm.scale").to(torch.float32) + 1.0
+	knorm_cpu = sf.get_tensor(f"{p}.attn.qknorm.knorm.scale").to(torch.float32) + 1.0
+	sage_safe = (float(qnorm_cpu.abs().max().item()) <= 12.0) and (float(knorm_cpu.abs().max().item()) <= 12.0)
+	blk = Krea2FusedMMDiTBlock(
 		qkvg_mod,
 		wo_mod,
 		mlp_mod,
@@ -371,9 +383,11 @@ def load_real_krea2_block_from_handle(
 		mod_lin=sf.get_tensor(f"{p}.mod.lin").to(device=dev, dtype=out_dtype),
 		prenorm_w=(sf.get_tensor(f"{p}.prenorm.scale").to(torch.float32) + 1.0).to(device=dev, dtype=out_dtype),
 		postnorm_w=(sf.get_tensor(f"{p}.postnorm.scale").to(torch.float32) + 1.0).to(device=dev, dtype=out_dtype),
-		qnorm_w=(sf.get_tensor(f"{p}.attn.qknorm.qnorm.scale").to(torch.float32) + 1.0).to(device=dev, dtype=torch.float32),
-		knorm_w=(sf.get_tensor(f"{p}.attn.qknorm.knorm.scale").to(torch.float32) + 1.0).to(device=dev, dtype=torch.float32),
+		qnorm_w=qnorm_cpu.to(device=dev, dtype=torch.float32),
+		knorm_w=knorm_cpu.to(device=dev, dtype=torch.float32),
 	)
+	blk._sage_safe = sage_safe
+	return blk
 
 
 class _PinnedBlockStaging:
@@ -394,6 +408,7 @@ class _PinnedBlockStaging:
 		self.postnorm_w = torch.empty((k_dim,), dtype=out_dtype, pin_memory=True)
 		self.qnorm_w = torch.empty((128,), dtype=torch.float32, pin_memory=True)
 		self.knorm_w = torch.empty((128,), dtype=torch.float32, pin_memory=True)
+		self.sage_safe = True
 
 	def fill_from_reader(self, reader: FastPinnedSafetensorsReader, block_idx: int) -> _PinnedBlockStaging:
 		"""Sequential `file.readinto` straight into pinned RAM (zero allocator churn, zero mmap faults!)."""
@@ -420,8 +435,11 @@ class _PinnedBlockStaging:
 		self.mod_lin.copy_(reader.read_cpu_small(f"{p}.mod.lin").to(self.out_dtype))
 		self.prenorm_w.copy_((reader.read_cpu_small(f"{p}.prenorm.scale").to(torch.float32) + 1.0).to(self.out_dtype))
 		self.postnorm_w.copy_((reader.read_cpu_small(f"{p}.postnorm.scale").to(torch.float32) + 1.0).to(self.out_dtype))
-		self.qnorm_w.copy_(reader.read_cpu_small(f"{p}.attn.qknorm.qnorm.scale").to(torch.float32) + 1.0)
-		self.knorm_w.copy_(reader.read_cpu_small(f"{p}.attn.qknorm.knorm.scale").to(torch.float32) + 1.0)
+		qnorm_cpu = reader.read_cpu_small(f"{p}.attn.qknorm.qnorm.scale").to(torch.float32) + 1.0
+		knorm_cpu = reader.read_cpu_small(f"{p}.attn.qknorm.knorm.scale").to(torch.float32) + 1.0
+		self.sage_safe = (float(qnorm_cpu.abs().max().item()) <= 12.0) and (float(knorm_cpu.abs().max().item()) <= 12.0)
+		self.qnorm_w.copy_(qnorm_cpu)
+		self.knorm_w.copy_(knorm_cpu)
 		return self
 
 	def copy_into_slot_async(self, slot: Krea2FusedMMDiTBlock, w_down_scratch: torch.Tensor) -> None:
@@ -433,7 +451,11 @@ class _PinnedBlockStaging:
 		slot.mlp.w_gate_up.copy_(self.w_gu, non_blocking=True)
 		slot.mlp.ws_gate_up.copy_(self.ws_gu, non_blocking=True)
 		w_down_scratch.copy_(self.w_down_raw, non_blocking=True)
-		slot.mlp.w_down.copy_(w_down_scratch.t())
+		ext = load_sycl_ext() if w_down_scratch.device.type == "xpu" else None
+		if ext is not None and hasattr(ext, "transpose_2d_i8"):
+			ext.transpose_2d_i8(w_down_scratch, slot.mlp.w_down)
+		else:
+			slot.mlp.w_down.copy_(w_down_scratch.t())
 		slot.mlp.ws_down.copy_(self.ws_down, non_blocking=True)
 		assert slot.mod_lin is not None and slot.prenorm_w is not None and slot.postnorm_w is not None
 		assert slot.qnorm_w is not None and slot.knorm_w is not None
@@ -442,6 +464,7 @@ class _PinnedBlockStaging:
 		slot.postnorm_w.copy_(self.postnorm_w, non_blocking=True)
 		slot.qnorm_w.copy_(self.qnorm_w, non_blocking=True)
 		slot.knorm_w.copy_(self.knorm_w, non_blocking=True)
+		slot._sage_safe = self.sage_safe
 
 
 class Krea2UMAEngine:

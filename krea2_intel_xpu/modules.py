@@ -6,12 +6,14 @@ entry, horizontal Q/K/V/Gate projection packing, and zero-BF16-intermediate SwiG
 
 from __future__ import annotations
 
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from krea2_intel_xpu.reference import quantize_int8_convrot_weight_ref
 from krea2_intel_xpu.runtime import prefer_tn_for_shape, probe_device
+from krea2_intel_xpu.sage_attn_xpu import is_sage_attn_enabled, sage_attention_prequant_xpu, sage_attention_xpu
 from krea2_intel_xpu.sycl_ext import load_sycl_ext
 from krea2_intel_xpu.triton_kernels import (
 	ActivationConvRotCache,
@@ -349,6 +351,13 @@ class Krea2FusedMMDiTBlock(nn.Module):
 		self.register_buffer("postnorm_w", postnorm_w)
 		self.register_buffer("qnorm_w", qnorm_w)
 		self.register_buffer("knorm_w", knorm_w)
+		self._sage_safe = True
+		if qnorm_w is not None and qnorm_w.device.type == "cpu":
+			if float(qnorm_w.abs().max().item()) > 12.0:
+				self._sage_safe = False
+		if knorm_w is not None and knorm_w.device.type == "cpu":
+			if float(knorm_w.abs().max().item()) > 12.0:
+				self._sage_safe = False
 
 	def forward(
 		self,
@@ -391,36 +400,80 @@ class Krea2FusedMMDiTBlock(nn.Module):
 		)
 		q = q.view(bsz, seq_len, self.num_heads, self.head_dim)
 		k = k.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
-		v = v.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+		v_4d = v.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
 
-		# Zero-copy strided FP32-accurate SYCL QK-Norm + 3-Axis RoPE + [B,M,H,D]->[B,H,M,D] transpose!
+		# Fast path: Fused SYCL QK-Norm + 3-Axis RoPE + Exact FP32 K-Mean Smooth + Per-Block INT8 -> Triton-XPU SageAttention!
 		ext = load_sycl_ext() if q.device.type == "xpu" else None
-		fused_rope_done = False
-		if self.qnorm_w is not None and self.knorm_w is not None and ext is not None and hasattr(ext, "head_rmsnorm_transpose_bf16") and q.dtype == torch.bfloat16:
-			q = ext.head_rmsnorm_transpose_bf16(q, self.qnorm_w, float(self.norm_eps), freqs)
-			k = ext.head_rmsnorm_transpose_bf16(k, self.knorm_w, float(self.norm_eps), freqs)
-			fused_rope_done = True
+		use_sage_fused = (
+			is_sage_attn_enabled()
+			and self._sage_safe
+			and q.device.type == "xpu"
+			and q.dtype == torch.bfloat16
+			and self.head_dim == 128
+			and seq_len >= 512
+			and self.qnorm_w is not None
+			and self.knorm_w is not None
+			and ext is not None
+			and hasattr(ext, "head_rmsnorm_rope_quant_perblock_i8")
+			and hasattr(ext, "transpose_bmd_bf16_to_bhm_fp16")
+		)
+		attn_out = None
+		if use_sage_fused:
+			try:
+				q_i8, q_s = ext.head_rmsnorm_rope_quant_perblock_i8(
+					q, self.qnorm_w, float(self.norm_eps), 64, False, freqs
+				)
+				k_i8, k_s = ext.head_rmsnorm_rope_quant_perblock_i8(
+					k, self.knorm_w, float(self.norm_eps), 32, True, freqs
+				)
+				v_fp16 = ext.transpose_bmd_bf16_to_bhm_fp16(v_4d)
+				attn_out = sage_attention_prequant_xpu(
+					q_i8, k_i8, v_fp16, q_s, k_s, out_dtype=q.dtype, bm=64, bn=32
+				)
+				del q_i8, k_i8, v_fp16, q_s, k_s
+			except Exception:
+				attn_out = None
+
+		if attn_out is None:
+			# Zero-copy strided FP32-accurate SYCL QK-Norm + 3-Axis RoPE + [B,M,H,D]->[B,H,M,D] transpose!
+			if ext is not None and hasattr(ext, "transpose_bmd_to_bhm_bf16") and v_4d.dtype == torch.bfloat16:
+				v = ext.transpose_bmd_to_bhm_bf16(v_4d)
+			else:
+				v = v_4d.transpose(1, 2).contiguous() if v_4d.device.type == "xpu" else v_4d.transpose(1, 2)
+			fused_rope_done = False
+			if self.qnorm_w is not None and self.knorm_w is not None and ext is not None and hasattr(ext, "head_rmsnorm_transpose_bf16") and q.dtype == torch.bfloat16:
+				q = ext.head_rmsnorm_transpose_bf16(q, self.qnorm_w, float(self.norm_eps), freqs)
+				k = ext.head_rmsnorm_transpose_bf16(k, self.knorm_w, float(self.norm_eps), freqs)
+				fused_rope_done = True
+			else:
+				if self.qnorm_w is not None:
+					q = F.rms_norm(q.float(), (self.head_dim,), weight=self.qnorm_w.float(), eps=self.norm_eps).to(q.dtype).transpose(1, 2)
+				else:
+					q = q.transpose(1, 2)
+				if self.knorm_w is not None:
+					k = F.rms_norm(k.float(), (self.head_dim,), weight=self.knorm_w.float(), eps=self.norm_eps).to(k.dtype).transpose(1, 2)
+				else:
+					k = k.transpose(1, 2)
+			if freqs is not None and not fused_rope_done:
+				q, k = _apply_krea2_rope(q, k, freqs)
+
+			if self._sage_safe:
+				attn_out = sage_attention_xpu(q, k, v, enable_gqa=(self.num_heads != self.num_kv_heads), smooth_k=True)
+			else:
+				attn_out = F.scaled_dot_product_attention(q, k, v, enable_gqa=(self.num_heads != self.num_kv_heads))
+			del v
+		# Pass 4D [B, H, M, 128] SDPA output directly into fused SYCL Attention Gate + RHT256 (0 transpose copy!)
+		if attn_out.dtype == torch.bfloat16 and self.head_dim == 128 and dim % 256 == 0:
+			h = self.wo(attn_out, sigmoid_gate=gate, residual=x, residual_scale=attn_gate_scale)
 		else:
-			if self.qnorm_w is not None:
-				q = F.rms_norm(q.float(), (self.head_dim,), weight=self.qnorm_w.float(), eps=self.norm_eps).to(q.dtype).transpose(1, 2)
-			else:
-				q = q.transpose(1, 2)
-			if self.knorm_w is not None:
-				k = F.rms_norm(k.float(), (self.head_dim,), weight=self.knorm_w.float(), eps=self.norm_eps).to(k.dtype).transpose(1, 2)
-			else:
-				k = k.transpose(1, 2)
-		if freqs is not None and not fused_rope_done:
-			q, k = _apply_krea2_rope(q, k, freqs)
-
-		attn_out = F.scaled_dot_product_attention(q, k, v, enable_gqa=(self.num_heads != self.num_kv_heads))
-		attn_out = attn_out.transpose(1, 2).reshape(bsz, seq_len, dim)
-
-		# Fused Attention Gate (sigmoid(gate) * attn_out) + ConvRot RHT256 + wo + pregate-folded Residual (0 extra DRAM!)
-		h = self.wo(attn_out, sigmoid_gate=gate, residual=x, residual_scale=attn_gate_scale)
+			attn_out = attn_out.transpose(1, 2).reshape(bsz, seq_len, dim)
+			h = self.wo(attn_out, sigmoid_gate=gate, residual=x, residual_scale=attn_gate_scale)
 
 		# Fused RMSNorm + AdaLN + ConvRot RHT256 -> SwiGLU MLP + postgate-folded Residual (0 extra DRAM!)
-		del attn_out, q, k, v, gate
-		# Only the position-wise MLP is tiled. All tokens still share full attention.
+		del attn_out, q, k, v_4d, gate
+		# Only the position-wise MLP is tiled by default when seq_len > 4096 (bounds transient gu_bf16
+		# workspace to ~201 MB on 32 GB UMA laptops, preventing WDDM memory-pressure throttling).
+		# Set KREA2_XPU_TILE_MLP=0 on >32 GB machines to run unsplit.
 		def mlp_part(part):
 			return self.mlp(
 				part, norm_weight=eff_mlp_nw, norm_eps=self.norm_eps,
@@ -428,7 +481,16 @@ class Krea2FusedMMDiTBlock(nn.Module):
 				residual=part, residual_scale=mlp_gate_scale,
 			)
 
-		if h.device.type == "xpu" and bsz == 1 and dim == 6144 and seq_len > 4096:
+		tile_env = os.environ.get("KREA2_XPU_TILE_MLP", "auto").strip().lower()
+		should_tile = (
+			h.device.type == "xpu"
+			and bsz == 1
+			and dim == 6144
+			and seq_len > 4096
+			and tile_env not in ("0", "false", "no", "off")
+		)
+
+		if should_tile:
 			parts = []
 			while h.shape[1] > 4096:
 				parts.append(mlp_part(h[:, :3072]))

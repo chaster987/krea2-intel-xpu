@@ -1382,17 +1382,41 @@ def krea2_w8a8_gated_convrot_linear(
 ) -> torch.Tensor:
 	"""End-to-end fused Attention Gate (`sigmoid(gate) * x`) + ConvRot W8A8 Linear + Residual for Krea 2 `attn.wo`."""
 	target_dtype = out_dtype or x.dtype
-	orig_shape = x.shape
-	g_2d = gate.reshape(-1, orig_shape[-1])
-	x_2d = x.reshape(-1, orig_shape[-1])
-
-	x_q, x_scale = fused_sigmoid_gate_convrot_rht_quant_int8(
-		g_2d,
-		x_2d,
-		group_size=convrot_groupsize,
-		use_triton=use_triton,
-		use_fp16_dot=use_fp16_dot,
-	)
+	if x.dim() == 4 and gate.dim() == 3:
+		# Direct zero-copy [B, H, M, 128] SDPA output + strided [B, M, H*128] gate (eliminates 152 MB transpose copy!)
+		orig_shape = gate.shape
+		ext = load_sycl_ext() if (use_triton and x.device.type == "xpu") else None
+		if (
+			ext is not None
+			and hasattr(ext, "sigmoid_gate_bhm_rht256_quant")
+			and convrot_groupsize == 256
+			and x.dtype == torch.bfloat16
+			and gate.dtype == torch.bfloat16
+			and x.shape[3] == 128
+			and gate.shape[2] == x.shape[1] * 128
+		):
+			x_q, x_scale = ext.sigmoid_gate_bhm_rht256_quant(gate, x)
+		else:
+			g_2d = gate.reshape(-1, orig_shape[-1])
+			x_2d = x.transpose(1, 2).reshape(-1, orig_shape[-1])
+			x_q, x_scale = fused_sigmoid_gate_convrot_rht_quant_int8(
+				g_2d,
+				x_2d,
+				group_size=convrot_groupsize,
+				use_triton=use_triton,
+				use_fp16_dot=use_fp16_dot,
+			)
+	else:
+		orig_shape = x.shape
+		g_2d = gate.reshape(-1, orig_shape[-1])
+		x_2d = x.reshape(-1, orig_shape[-1])
+		x_q, x_scale = fused_sigmoid_gate_convrot_rht_quant_int8(
+			g_2d,
+			x_2d,
+			group_size=convrot_groupsize,
+			use_triton=use_triton,
+			use_fp16_dot=use_fp16_dot,
+		)
 	out_2d = _hybrid_xpu_gemm_epilogue(
 		x_q,
 		qweight,

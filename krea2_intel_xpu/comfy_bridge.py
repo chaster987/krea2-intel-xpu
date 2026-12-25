@@ -35,6 +35,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from krea2_intel_xpu.sage_attn_xpu import is_sage_attn_enabled
 from krea2_intel_xpu.sycl_ext import is_sycl_ext_available
 from krea2_intel_xpu.triton_kernels import (
 	fused_convrot_rht_quant_int8,
@@ -101,6 +102,7 @@ def get_xpu_bridge_config() -> dict[str, Any]:
 		"backend": backend,
 		"patch_comfy_core": patch_core,
 		"sycl_ext_available": is_sycl_ext_available(),
+		"sage_attn_enabled": is_sage_attn_enabled(),
 	}
 
 

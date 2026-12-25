@@ -33,6 +33,12 @@ from krea2_intel_xpu.reference import (
 )
 from krea2_intel_xpu.roofline import HARDWARE_SPECS, HardwareSpec, KREA2_INT8_LAYERS, krea2_step_roofline
 from krea2_intel_xpu.runtime import DeviceProfile, best_available_device, prefer_tn_for_shape, probe_device
+from krea2_intel_xpu.sage_attn_xpu import (
+	is_sage_attn_enabled,
+	quantize_per_block_bhm,
+	sage_attention_prequant_xpu,
+	sage_attention_xpu,
+)
 from krea2_intel_xpu.triton_kernels import (
 	ActivationConvRotCache,
 	WeightTransposeCache,
@@ -69,6 +75,7 @@ __all__ = [
 	"fused_rmsnorm_adaln_convrot_rht_quant_int8",
 	"fused_swiglu_convrot_rht_quant_int8",
 	"get_xpu_bridge_config",
+	"is_sage_attn_enabled",
 	"is_sycl_ext_available",
 	"is_xpu_available",
 	"krea2_step_roofline",
@@ -83,9 +90,12 @@ __all__ = [
 	"probe_device",
 	"quantize_int8_convrot_weight_ref",
 	"quantize_int8_rowwise_ref",
+	"quantize_per_block_bhm",
 	"query_host_memory",
 	"register_comfy_kitchen_backend",
 	"reset_sycl_ext_cache",
+	"sage_attention_prequant_xpu",
+	"sage_attention_xpu",
 	"unregister_comfy_kitchen_backend",
 	"w8a8_convrot_linear_ref",
 ]

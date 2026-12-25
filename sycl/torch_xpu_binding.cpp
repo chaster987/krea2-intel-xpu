@@ -92,6 +92,169 @@ std::tuple<torch::Tensor, torch::Tensor> py_sigmoid_gate_rht256_quant(torch::Ten
     return py_gated_rht256_quant_impl<false>(gate, x);
 }
 
+std::tuple<torch::Tensor, torch::Tensor> py_sigmoid_gate_bhm_rht256_quant(torch::Tensor gate, torch::Tensor attn_bhm) {
+    TORCH_CHECK(gate.is_xpu() && attn_bhm.is_xpu(), "Expected Intel XPU tensors");
+    TORCH_CHECK(gate.scalar_type() == torch::kBFloat16 && attn_bhm.scalar_type() == torch::kBFloat16,
+                "Expected BF16 tensors");
+    TORCH_CHECK(gate.dim() == 3 && attn_bhm.dim() == 4, "gate must be [B,M,K] and attn_bhm must be [B,H,M,128]");
+    const int B = static_cast<int>(gate.size(0));
+    const int M = static_cast<int>(gate.size(1));
+    const int K = static_cast<int>(gate.size(2));
+    TORCH_CHECK(K % 256 == 0 && attn_bhm.size(0) == B && attn_bhm.size(1) == K / 128 &&
+                attn_bhm.size(2) == M && attn_bhm.size(3) == 128,
+                "Shape mismatch between gate [B,M,K] and attn_bhm [B,K/128,M,128]");
+    auto gc = (gate.stride(2) == 1) ? gate : gate.contiguous();
+    auto ac = attn_bhm.contiguous();
+    auto x_q = torch::empty({B * M, K}, gc.options().dtype(torch::kInt8));
+    auto x_s = torch::empty({B * M}, gc.options().dtype(torch::kFloat32));
+    sycl::queue& q = get_xpu_queue(gc);
+    krea2::sycl_fused_sigmoid_gate_bhm_rht256_quant_bf16(
+        q,
+        reinterpret_cast<const krea2::bf16_raw_t*>(gc.data_ptr()),
+        reinterpret_cast<const krea2::bf16_raw_t*>(ac.data_ptr()),
+        x_q.data_ptr<int8_t>(),
+        x_s.data_ptr<float>(),
+        B, M, K, gc.stride(0), gc.stride(1));
+    return std::make_tuple(x_q, x_s);
+}
+
+torch::Tensor py_transpose_bmd_to_bhm_bf16(torch::Tensor x) {
+    TORCH_CHECK(x.is_xpu() && x.scalar_type() == torch::kBFloat16 && x.dim() == 4,
+                "x must be 4D [B, M, H, D] BF16 XPU tensor");
+    auto xc = (x.stride(3) == 1) ? x : x.contiguous();
+    const int64_t B = xc.size(0), M = xc.size(1), H = xc.size(2), D = xc.size(3);
+    auto out = torch::empty({B, H, M, D}, xc.options());
+    sycl::queue& q = get_xpu_queue(xc);
+    krea2::sycl_transpose_bmd_to_bhm_bf16(
+        q,
+        reinterpret_cast<const krea2::bf16_raw_t*>(xc.data_ptr()),
+        reinterpret_cast<krea2::bf16_raw_t*>(out.data_ptr()),
+        B, M, H, D, xc.stride(0), xc.stride(1), xc.stride(2));
+    return out;
+}
+
+torch::Tensor py_transpose_2d_i8(torch::Tensor src, c10::optional<torch::Tensor> dst_opt = c10::nullopt) {
+    TORCH_CHECK(src.is_xpu() && src.scalar_type() == torch::kInt8 && src.dim() == 2,
+                "src must be 2D [R, C] int8 XPU tensor");
+    auto sc = src.contiguous();
+    const int64_t R = sc.size(0), C = sc.size(1);
+    torch::Tensor out;
+    if (dst_opt.has_value() && dst_opt->defined()) {
+        TORCH_CHECK(dst_opt->is_xpu() && dst_opt->scalar_type() == torch::kInt8 &&
+                    dst_opt->is_contiguous() && dst_opt->size(0) == C && dst_opt->size(1) == R,
+                    "dst must be contiguous [C, R] int8 XPU tensor");
+        out = *dst_opt;
+    } else {
+        out = torch::empty({C, R}, sc.options());
+    }
+    sycl::queue& q = get_xpu_queue(sc);
+    krea2::sycl_transpose_2d_i8(q, sc.data_ptr<int8_t>(), out.data_ptr<int8_t>(), R, C);
+    return out;
+}
+
+torch::Tensor py_transpose_bmd_bf16_to_bhm_fp16(torch::Tensor x) {
+    TORCH_CHECK(x.is_xpu() && x.scalar_type() == torch::kBFloat16 && x.dim() == 4 && x.size(3) == 128,
+                "x must be 4D [B, M, H, 128] BF16 XPU tensor");
+    auto xc = (x.stride(3) == 1) ? x : x.contiguous();
+    const int64_t B = xc.size(0), M = xc.size(1), H = xc.size(2);
+    auto out = torch::empty({B, H, M, 128}, xc.options().dtype(torch::kFloat16));
+    sycl::queue& q = get_xpu_queue(xc);
+    krea2::sycl_transpose_bmd_bf16_to_bhm_fp16(
+        q,
+        reinterpret_cast<const krea2::bf16_raw_t*>(xc.data_ptr()),
+        reinterpret_cast<sycl::half*>(out.data_ptr()),
+        B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+    return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> py_head_rmsnorm_rope_quant_perblock_i8(
+    torch::Tensor x,
+    torch::Tensor weight,
+    double eps,
+    int64_t block_size,
+    bool smooth_k = false,
+    c10::optional<torch::Tensor> freqs_opt = c10::nullopt) {
+    TORCH_CHECK(x.is_xpu() && x.scalar_type() == torch::kBFloat16 && x.dim() == 4 && x.size(3) == 128,
+                "x must be 4D [B, M, H, 128] BF16 XPU tensor");
+    TORCH_CHECK(block_size == 32 || block_size == 64, "block_size must be 32 or 64");
+    auto xc = (x.stride(3) == 1) ? x : x.contiguous();
+    const int64_t B = xc.size(0), M = xc.size(1), H = xc.size(2);
+    const int64_t num_blks = (M + block_size - 1) / block_size;
+    auto out_i8 = torch::empty({B, H, M, 128}, xc.options().dtype(torch::kInt8));
+    auto scales = torch::empty({B, H, num_blks}, xc.options().dtype(torch::kFloat32));
+    auto wf = weight.to(xc.device(), torch::kFloat32).reshape({128}).contiguous();
+    torch::Tensor ff;
+    const float* fp = nullptr;
+    if (freqs_opt.has_value() && freqs_opt->defined()) {
+        ff = freqs_opt->to(xc.device(), torch::kFloat32).contiguous();
+        fp = ff.data_ptr<float>();
+    }
+    sycl::queue& q = get_xpu_queue(xc);
+    const auto* xp = reinterpret_cast<const krea2::bf16_raw_t*>(xc.data_ptr());
+    if (smooth_k) {
+        auto partials = torch::empty({B, H, 8, 128}, xc.options().dtype(torch::kFloat32));
+        krea2::sycl_head_rmsnorm_rope_kmean_partials_f32(
+            q, xp, partials.data_ptr<float>(), wf.data_ptr<float>(), fp,
+            static_cast<float>(eps), B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+        if (block_size == 32) {
+            krea2::sycl_head_rmsnorm_rope_quant_perblock_i8<32, true>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), wf.data_ptr<float>(), fp,
+                partials.data_ptr<float>(), static_cast<float>(eps), B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+        } else {
+            krea2::sycl_head_rmsnorm_rope_quant_perblock_i8<64, true>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), wf.data_ptr<float>(), fp,
+                partials.data_ptr<float>(), static_cast<float>(eps), B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+        }
+    } else {
+        if (block_size == 32) {
+            krea2::sycl_head_rmsnorm_rope_quant_perblock_i8<32, false>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), wf.data_ptr<float>(), fp,
+                nullptr, static_cast<float>(eps), B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+        } else {
+            krea2::sycl_head_rmsnorm_rope_quant_perblock_i8<64, false>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), wf.data_ptr<float>(), fp,
+                nullptr, static_cast<float>(eps), B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+        }
+    }
+    return std::make_tuple(out_i8, scales);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> py_quant_perblock_bhm_i8(
+    torch::Tensor x,
+    int64_t block_size,
+    bool smooth_mean = false) {
+    TORCH_CHECK(x.is_xpu() && x.scalar_type() == torch::kBFloat16 && x.dim() == 4 && x.size(3) == 128,
+                "x must be 4D [B, H, M, 128] BF16 XPU tensor");
+    TORCH_CHECK(block_size == 32 || block_size == 64, "block_size must be 32 or 64");
+    auto xc = x.contiguous();
+    const int64_t B = xc.size(0), H = xc.size(1), M = xc.size(2);
+    const int64_t num_blks = (M + block_size - 1) / block_size;
+    auto out_i8 = torch::empty({B, H, M, 128}, xc.options().dtype(torch::kInt8));
+    auto scales = torch::empty({B, H, num_blks}, xc.options().dtype(torch::kFloat32));
+    sycl::queue& q = get_xpu_queue(xc);
+    const auto* xp = reinterpret_cast<const krea2::bf16_raw_t*>(xc.data_ptr());
+    if (smooth_mean) {
+        auto partials = torch::empty({B, H, 8, 128}, xc.options().dtype(torch::kFloat32));
+        krea2::sycl_bhm_mean_partials_bf16(q, xp, partials.data_ptr<float>(), B, H, M);
+        if (block_size == 32) {
+            krea2::sycl_quant_perblock_bhm_i8<32, true>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), partials.data_ptr<float>(), B, H, M);
+        } else {
+            krea2::sycl_quant_perblock_bhm_i8<64, true>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), partials.data_ptr<float>(), B, H, M);
+        }
+    } else {
+        if (block_size == 32) {
+            krea2::sycl_quant_perblock_bhm_i8<32, false>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), nullptr, B, H, M);
+        } else {
+            krea2::sycl_quant_perblock_bhm_i8<64, false>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), nullptr, B, H, M);
+        }
+    }
+    return std::make_tuple(out_i8, scales);
+}
+
 std::tuple<torch::Tensor, torch::Tensor> py_rmsnorm_adaln_rht256_quant(
     torch::Tensor x,
     c10::optional<torch::Tensor> norm_w_opt,
@@ -277,6 +440,22 @@ PYBIND11_MODULE(_krea2_xpu_sycl, m) {
     m.def("swiglu_rht256_quant", &py_swiglu_rht256_quant, "Fused 1-pass SLM SYCL 2020 SwiGLU + Radix-4 RHT256 + INT8 quant");
     m.def("sigmoid_gate_rht256_quant", &py_sigmoid_gate_rht256_quant,
           "Fused 1-pass SLM SYCL 2020 Attention Gate (sigmoid(gate)*x) + Radix-4 RHT256 + INT8 quant");
+    m.def("sigmoid_gate_bhm_rht256_quant", &py_sigmoid_gate_bhm_rht256_quant,
+          "Zero-copy [B,H,M,128] SDPA output + strided [B,M,D] gate -> sigmoid*attn + RHT256 + INT8 quant");
+    m.def("transpose_bmd_to_bhm_bf16", &py_transpose_bmd_to_bhm_bf16,
+          "Vectorized zero-copy strided [B,M,H,D] -> contiguous [B,H,M,D] BF16 transpose");
+    m.def("transpose_2d_i8", &py_transpose_2d_i8,
+          py::arg("src"), py::arg("dst") = c10::nullopt,
+          "Bank-conflict-free 64x64 SLM SYCL 2D INT8 transpose ([R,C] -> [C,R])");
+    m.def("transpose_bmd_bf16_to_bhm_fp16", &py_transpose_bmd_bf16_to_bhm_fp16,
+          "Vectorized zero-copy strided [B,M,H,128] BF16 -> contiguous [B,H,M,128] FP16 transpose (for SageAttention V)");
+    m.def("head_rmsnorm_rope_quant_perblock_i8", &py_head_rmsnorm_rope_quant_perblock_i8,
+          py::arg("x"), py::arg("weight"), py::arg("eps"), py::arg("block_size"),
+          py::arg("smooth_k") = false, py::arg("freqs") = c10::nullopt,
+          "Fused strided QK-Norm + 3-Axis RoPE + optional exact FP32 K-mean smooth + Per-Block INT8 quant");
+    m.def("quant_perblock_bhm_i8", &py_quant_perblock_bhm_i8,
+          py::arg("x"), py::arg("block_size"), py::arg("smooth_mean") = false,
+          "SYCL Per-Block INT8 quantizer for [B,H,M,128] BF16 tensors (+ optional exact channel mean smooth)");
     m.def("rmsnorm_adaln_rht256_quant", &py_rmsnorm_adaln_rht256_quant,
           "Single-launch 2KB-SLM SYCL 2020 RMSNorm + AdaLN + Radix-4 RHT256 + INT8 quant");
     m.def("head_rmsnorm_transpose_bf16", &py_head_rmsnorm_transpose_bf16,
