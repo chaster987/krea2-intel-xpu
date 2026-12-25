@@ -10,6 +10,14 @@ Drop this folder into `ComfyUI/custom_nodes/krea2-intel-xpu` to automatically un
 from __future__ import annotations
 
 import logging
+import os
+import sys
+
+# ComfyUI 0.50 loads custom nodes via importlib.util.spec_from_file_location without
+# adding the plugin directory to sys.path; ensure `krea2_intel_xpu.*` resolves cleanly.
+_PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+if _PLUGIN_DIR not in sys.path:
+	sys.path.insert(0, _PLUGIN_DIR)
 
 from krea2_intel_xpu.comfy_bridge import is_xpu_available, patch_comfyui_xpu_int8
 

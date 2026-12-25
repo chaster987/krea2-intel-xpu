@@ -655,3 +655,37 @@ def test_fast_pinned_reader_and_uma_engine_streaming(tmp_path, lazy, monkeypatch
 		assert not eng._pending
 
 	eng.close()
+
+
+def test_inference_mode_tensor_cache_no_runtime_error() -> None:
+	"""Regression test for Issue #2: torch.inference_mode() tensors must not raise on _version access."""
+	dev = _detect_accel_device() or "cpu"
+	act_cache = ActivationConvRotCache()
+	w_cache = WeightTransposeCache()
+	with torch.inference_mode():
+		x = torch.randn(8, 256, device=dev, dtype=torch.bfloat16)
+		w1, ws1 = quantize_int8_convrot_weight_ref(torch.randn(128, 256, device=dev) * 0.05, group_size=256)
+		w2, ws2 = quantize_int8_convrot_weight_ref(torch.randn(128, 256, device=dev) * 0.05, group_size=256)
+		_ = w_cache.get_transposed(w1)
+		out1 = krea2_w8a8_convrot_linear(x, w1, ws1, act_cache=act_cache, use_triton=False)
+		out2 = krea2_w8a8_convrot_linear(x, w2, ws2, act_cache=act_cache, use_triton=False)
+	assert out1.shape == (8, 128) and out2.shape == (8, 128)
+	assert act_cache.misses == 1 and act_cache.hits == 1
+
+
+def test_root_init_spec_from_file_location_without_sys_path(monkeypatch) -> None:
+	"""Regression test for Issue #1: ComfyUI spec_from_file_location loading without repo root on sys.path."""
+	import importlib.util
+	import os
+	import sys
+
+	repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+	init_py = os.path.join(repo_root, "__init__.py")
+	filtered_path = [p for p in sys.path if os.path.abspath(p or ".") != os.path.abspath(repo_root)]
+	monkeypatch.setattr(sys, "path", filtered_path)
+	spec = importlib.util.spec_from_file_location("comfy_custom_node_krea2_test", init_py)
+	assert spec is not None and spec.loader is not None
+	mod = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(mod)
+	assert repo_root in sys.path
+	assert hasattr(mod, "NODE_CLASS_MAPPINGS")

@@ -42,6 +42,16 @@ except ImportError:
 	TRITON_AVAILABLE = False
 
 
+def _tensor_version(t: torch.Tensor) -> int:
+	"""Return t._version, or 0 for torch.inference_mode() tensors (which do not track version counters)."""
+	if torch.is_inference(t):
+		return 0
+	try:
+		return int(t._version)
+	except RuntimeError:
+		return 0
+
+
 class WeightTransposeCache:
 	"""Identity-keyed weak-reference cache holding pre-transposed contiguous INT8 weights [K, N] for torch._int_mm.
 
@@ -55,7 +65,7 @@ class WeightTransposeCache:
 
 	def get_transposed(self, weight: torch.Tensor) -> torch.Tensor:
 		key = id(weight)
-		ver = getattr(weight, "_version", 0)
+		ver = _tensor_version(weight)
 		entry = self._cache.get(key)
 		if entry is not None:
 			ref, cached_ver, cached_wt = entry
@@ -112,7 +122,7 @@ class ActivationConvRotCache:
 		ref, ver, ptr, shape, stride, gs, fp16, x_q, x_scale = entry
 		if (
 			ref() is x
-			and getattr(x, "_version", 0) == ver
+			and _tensor_version(x) == ver
 			and x.data_ptr() == ptr
 			and tuple(x.shape) == shape
 			and tuple(x.stride()) == stride
@@ -135,7 +145,7 @@ class ActivationConvRotCache:
 	) -> None:
 		self._entry = (
 			weakref.ref(x),
-			getattr(x, "_version", 0),
+			_tensor_version(x),
 			x.data_ptr(),
 			tuple(x.shape),
 			tuple(x.stride()),
