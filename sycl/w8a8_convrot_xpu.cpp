@@ -367,9 +367,10 @@ inline void sycl_fused_swiglu_rht256_quant(
 // SYCL Kernel 1B-BHM: Zero-Copy [B, H, M, 128] SDPA output + strided [B, M, H*128] gate -> sigmoid(gate)*attn + RHT256!
 // Built on our Xe3-optimal 2 KB Ping-Pong SLM engine (0 register spill). Eliminates the entire
 // `attn_out.transpose(1, 2).reshape(B, M, D)` 152 MB/blk copy (~1.95 ms/blk @ M=6232 + 76 MB VRAM!).
-inline void sycl_fused_sigmoid_gate_bhm_rht256_quant_bf16(
+template <bool HasGate>
+inline void sycl_fused_bhm_rht256_quant_bf16_impl(
     sycl::queue& q,
-    const bf16_raw_t* d_gate,   // [B, M, H*128], row stride s_gm, batch stride s_gb
+    const bf16_raw_t* d_gate,   // [B, M, H*128], row stride s_gm, batch stride s_gb (unused when !HasGate)
     const bf16_raw_t* d_attn,   // [B, H, M, 128] contiguous (H = K / 128)
     int8_t* d_xq,               // [B*M, K] contiguous
     float* d_scale,             // [B*M] contiguous
@@ -396,8 +397,10 @@ inline void sycl_fused_sigmoid_gate_bhm_rht256_quant_bf16(
                 const int b = grow / M;
                 const int m = grow - b * M;
                 const int tid = static_cast<int>(item.get_local_id(0));
-                const bf16_raw_t* row_g = d_gate + static_cast<size_t>(b) * static_cast<size_t>(s_gb)
-                                                 + static_cast<size_t>(m) * static_cast<size_t>(s_gm);
+                const bf16_raw_t* row_g = HasGate
+                    ? (d_gate + static_cast<size_t>(b) * static_cast<size_t>(s_gb)
+                              + static_cast<size_t>(m) * static_cast<size_t>(s_gm))
+                    : nullptr;
                 const bf16_raw_t* attn_b = d_attn + static_cast<size_t>(b) * static_cast<size_t>(H * m64 * 128);
                 int8_t* row_xq = d_xq + static_cast<size_t>(grow) * K;
                 const int idx1 = ((tid >> 2) << 4) + (tid & 3);
@@ -407,16 +410,21 @@ inline void sycl_fused_sigmoid_gate_bhm_rht256_quant_bf16(
                 const int col_in_h = (tid & 31) * 4;
 
                 auto run_grp = [&](int g, float& a, float& b_v, float& c, float& d) {
-                    const size_t goff = static_cast<size_t>(g) * G + static_cast<size_t>(tid) * 4;
                     const int64_t head_idx = static_cast<int64_t>(g * 2 + head_sub);
                     const bf16_raw_t* aptr = attn_b + (head_idx * m64 + m) * 128 + col_in_h;
-                    float g0, g1, g2, g3, u0, u1, u2, u3;
-                    load_bf16x4_as_f32(row_g + goff, g0, g1, g2, g3);
+                    float u0, u1, u2, u3;
                     load_bf16x4_as_f32(aptr, u0, u1, u2, u3);
-                    a = (1.0f / (1.0f + sycl::native::exp(-g0))) * u0;
-                    b_v = (1.0f / (1.0f + sycl::native::exp(-g1))) * u1;
-                    c = (1.0f / (1.0f + sycl::native::exp(-g2))) * u2;
-                    d = (1.0f / (1.0f + sycl::native::exp(-g3))) * u3;
+                    if constexpr (HasGate) {
+                        const size_t goff = static_cast<size_t>(g) * G + static_cast<size_t>(tid) * 4;
+                        float g0, g1, g2, g3;
+                        load_bf16x4_as_f32(row_g + goff, g0, g1, g2, g3);
+                        a = (1.0f / (1.0f + sycl::native::exp(-g0))) * u0;
+                        b_v = (1.0f / (1.0f + sycl::native::exp(-g1))) * u1;
+                        c = (1.0f / (1.0f + sycl::native::exp(-g2))) * u2;
+                        d = (1.0f / (1.0f + sycl::native::exp(-g3))) * u3;
+                    } else {
+                        a = u0; b_v = u1; c = u2; d = u3;
+                    }
                     rht4_inplace(a, b_v, c, d);
                     const int tb = (g & 1) * G;
                     slm_tile[tb + tid * 4 + 0] = a; slm_tile[tb + tid * 4 + 1] = b_v;
@@ -462,6 +470,26 @@ inline void sycl_fused_sigmoid_gate_bhm_rht256_quant_bf16(
                 }
             });
     });
+}
+
+inline void sycl_fused_sigmoid_gate_bhm_rht256_quant_bf16(
+    sycl::queue& q,
+    const bf16_raw_t* d_gate,
+    const bf16_raw_t* d_attn,
+    int8_t* d_xq,
+    float* d_scale,
+    int B, int M, int K,
+    int64_t s_gb, int64_t s_gm) {
+    sycl_fused_bhm_rht256_quant_bf16_impl<true>(q, d_gate, d_attn, d_xq, d_scale, B, M, K, s_gb, s_gm);
+}
+
+inline void sycl_fused_bhm_rht256_quant_bf16(
+    sycl::queue& q,
+    const bf16_raw_t* d_attn,
+    int8_t* d_xq,
+    float* d_scale,
+    int B, int M, int K) {
+    sycl_fused_bhm_rht256_quant_bf16_impl<false>(q, nullptr, d_attn, d_xq, d_scale, B, M, K, 0, 0);
 }
 
 // SYCL Kernel 1E: Vectorized zero-copy strided [B, M, H, D] -> contiguous [B, H, M, D] BF16 transpose (for V!).

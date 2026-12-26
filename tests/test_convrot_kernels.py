@@ -875,13 +875,17 @@ def test_v7_sycl_kernels_and_sage_attention_on_xpu() -> None:
 	assert torch.equal(ext.transpose_bmd_to_bhm_bf16(v4), v4.transpose(1, 2).contiguous())
 	assert torch.equal(ext.transpose_bmd_bf16_to_bhm_fp16(v4), v4.transpose(1, 2).half().contiguous())
 
-	# 3. Zero-copy 4D [B,H,M,128] Attention Gate + RHT256 matches 2D reference bit-exact
+	# 3. Zero-copy 4D [B,H,M,128] Attention Gate + RHT256 & non-gated rht256_bhm_quant match 2D reference bit-exact
 	attn_bhm = torch.randn(1, 16, 48, 128, device=dev, dtype=torch.bfloat16) * 0.5
 	gate_bmd = buf[:, :48, :2048]
 	xq_bhm, xs_bhm = ext.sigmoid_gate_bhm_rht256_quant(gate_bmd, attn_bhm)
 	xq_2d, xs_2d = ext.sigmoid_gate_rht256_quant(gate_bmd.reshape(48, 2048), attn_bhm.transpose(1, 2).reshape(48, 2048))
 	torch.testing.assert_close(xs_bhm, xs_2d, rtol=1e-5, atol=1e-5)
 	assert (xq_bhm.to(torch.int16) - xq_2d.to(torch.int16)).abs().max().item() == 0
+	xq_nb, xs_nb = ext.rht256_bhm_quant(attn_bhm)
+	xq_nb2, xs_nb2 = ext.rht256_quant(attn_bhm.transpose(1, 2).reshape(48, 2048).contiguous())
+	torch.testing.assert_close(xs_nb, xs_nb2, rtol=1e-5, atol=1e-5)
+	assert (xq_nb.to(torch.int16) - xq_nb2.to(torch.int16)).abs().max().item() == 0
 
 	# 4. Fused SYCL QK-Norm + 3-Axis RoPE + Exact FP32 K-Mean Smooth + Per-Block INT8 Quant + SageAttention!
 	M = 537  # deliberate non-multiple of 32 & 64 to exercise tail path!

@@ -122,6 +122,28 @@ std::tuple<torch::Tensor, torch::Tensor> py_sigmoid_gate_bhm_rht256_quant(torch:
     return std::make_tuple(x_q, x_s);
 }
 
+std::tuple<torch::Tensor, torch::Tensor> py_rht256_bhm_quant(torch::Tensor attn_bhm) {
+    TORCH_CHECK(attn_bhm.is_xpu(), "Expected Intel XPU tensor");
+    TORCH_CHECK(attn_bhm.scalar_type() == torch::kBFloat16, "Expected BF16 tensor");
+    TORCH_CHECK(attn_bhm.dim() == 4 && attn_bhm.size(3) == 128 && (attn_bhm.size(1) % 2 == 0),
+                "attn_bhm must be [B,H,M,128] with even H");
+    const int B = static_cast<int>(attn_bhm.size(0));
+    const int H = static_cast<int>(attn_bhm.size(1));
+    const int M = static_cast<int>(attn_bhm.size(2));
+    const int K = H * 128;
+    auto ac = attn_bhm.contiguous();
+    auto x_q = torch::empty({B * M, K}, ac.options().dtype(torch::kInt8));
+    auto x_s = torch::empty({B * M}, ac.options().dtype(torch::kFloat32));
+    sycl::queue& q = get_xpu_queue(ac);
+    krea2::sycl_fused_bhm_rht256_quant_bf16(
+        q,
+        reinterpret_cast<const krea2::bf16_raw_t*>(ac.data_ptr()),
+        x_q.data_ptr<int8_t>(),
+        x_s.data_ptr<float>(),
+        B, M, K);
+    return std::make_tuple(x_q, x_s);
+}
+
 torch::Tensor py_transpose_bmd_to_bhm_bf16(torch::Tensor x) {
     TORCH_CHECK(x.is_xpu() && x.scalar_type() == torch::kBFloat16 && x.dim() == 4,
                 "x must be 4D [B, M, H, D] BF16 XPU tensor");
@@ -562,6 +584,8 @@ PYBIND11_MODULE(_krea2_xpu_sycl, m) {
           "Fused 1-pass SLM SYCL 2020 Attention Gate (sigmoid(gate)*x) + Radix-4 RHT256 + INT8 quant");
     m.def("sigmoid_gate_bhm_rht256_quant", &py_sigmoid_gate_bhm_rht256_quant,
           "Zero-copy [B,H,M,128] SDPA output + strided [B,M,D] gate -> sigmoid*attn + RHT256 + INT8 quant");
+    m.def("rht256_bhm_quant", &py_rht256_bhm_quant,
+          "Zero-copy [B,H,M,128] SDPA output -> direct RHT256 + INT8 quant (skips transpose copy for MOSS/Flux/DiT)");
     m.def("transpose_bmd_to_bhm_bf16", &py_transpose_bmd_to_bhm_bf16,
           "Vectorized zero-copy strided [B,M,H,D] -> contiguous [B,H,M,D] BF16 transpose");
     m.def("transpose_2d_i8", &py_transpose_2d_i8,
