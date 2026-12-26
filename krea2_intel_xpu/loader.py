@@ -133,7 +133,7 @@ class FastPinnedSafetensorsReader:
 		s, e = info["data_offsets"]
 		nbytes = e - s
 		self._fh.seek(self.data_start + s)
-		mv = memoryview(dst.view(torch.uint8).reshape(-1).numpy())
+		mv = memoryview(dst.reshape(-1).view(torch.uint8).numpy())
 		nread = self._fh.readinto(mv[:nbytes])
 		if nread != nbytes:
 			raise IOError(f"Short read for {key}: got {nread}, expected {nbytes}")
