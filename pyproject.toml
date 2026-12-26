@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xpu-fast-ops"
-version = "0.3.1"
+version = "0.4.0"
 description = "Native SYCL 2020 + Intel oneDNN + Triton-XPU Fast Operators for Intel Arc XPU (Xe3/Xe2) — ComfyUI comfy-kitchen Backend, SageAttention & UMA DiT Engine"
 readme = "README.md"
 requires-python = ">=3.11"

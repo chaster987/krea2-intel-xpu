@@ -55,6 +55,7 @@ Measured end-to-end (`Qwen3-VL-4B INT8 ConvRot` → `Krea 2 12B INT8 ConvRot DiT
 | **Zero-Copy 4D `sigmoid_gate_bhm_rht256_quant` (`[B,H,M,128]` direct)** | `4.32 ms` (transpose + gate + RHT) | **`2.13 ms`** (`-76 MB` peak VRAM!) | **2.03×** (`max_i8_diff = 0`) |
 | **`64×64` Bank-Conflict-Free SLM SYCL `transpose_2d_i8` (`6144×16384`)** | `7.69 ms` (`26.2 GB/s`, PyTorch XPU) | **`2.26 ms`** (**`89.0 GB/s`**) | **3.40×** (bit-exact `torch.equal`) |
 | **Bit-Exact SYCL NHWC BF16 `vae_rmsnorm_silu` (`1536×1024` VAE decode)** | `851.8 ms` (PyTorch XPU) | **`535.6 ms`** (`1204 ms` @ `2048×1536`) | **1.59×–1.62×** (bit-exact `torch.equal`) |
+| **REAL 42-Layer `MOSS-Image 5B` INT8 ConvRot (`4.48 GiB` 100% resident)** | `1.188 s` / `1.992 s` (BF16 SDPA) | **`1.040 s/step`** (`1024²`) / **`1.737 s/step`** (`1536×1024`) | **1.14×–1.15×** (`cos=0.9990`, fused SYCL `SiTU` + Half-RoPE + SageV7) |
 | **oneDNN `s8->bf16` GEMMs + Cached `dnnl::stream` (`M=6232`)** | — | **`104–107 TOPS`** / `120 TOPS` peak | **87–89%** of Arc B390 INT8 ceiling |
 
 ### 3. Real Trained 13.49 GB Weights (`krea2_turbo_int8_convrot.safetensors`, 878/878 Tensors) + Real `qwen_image_vae.safetensors`
@@ -157,7 +158,7 @@ python scripts\bench_krea2_xpu.py --tokens 64,256,512,1024,2048,4096
 Copy or symlink this repo into `ComfyUI/custom_nodes/krea2-intel-xpu` (no `COMFY_KITCHEN_ENABLE_TRITON_WINDOWS=1` needed), **or** install as a standalone library (`pip install -e . --no-build-isolation`) and call `register_comfy_kitchen_backend()` / `unregister_comfy_kitchen_backend()` directly with zero `custom_nodes` hijacking.
 
 - **Version-resilient & low-coupling**: registers `"xpu_krea2"` via `comfy_kitchen.registry` with dynamic `FunctionConstraints.call_rules` and automatic fallback to the next backend (`OmniXPU` / `triton` / `eager`) on unsupported activations (`situ`, etc.), unknown kwargs, or runtime errors. In default `auto` mode, probes `supports_int8_compute()` / `supports_fast_matmul()` before patching and skips core hooks if ComfyUI or `ComfyUI-OmniXPU` already enabled XPU INT8.
-- **Native fused activations in ComfyUI**: accelerates `int8_linear` (per-channel & scalar tensor-wise scales), `input_act="swiglu"` (zero-copy strided SYCL `swiglu_rht256_quant`), `input_act="rms_norm"` (single-launch SYCL `rmsnorm_adaln_rht256_quant`), `input_act="gelu_tanh"`, `residual + residual_scale`, and `int8_linear_rms_modulated`.
+- **Native fused activations in ComfyUI**: accelerates `int8_linear` (per-channel & scalar tensor-wise scales), `input_act="swiglu"` (Krea 2 zero-copy strided SYCL `swiglu_rht256_quant`), `input_act="situ"` (MOSS-Image zero-copy strided SYCL `situ_rht256_quant`, overflow-safe at `±1e4`), `input_act="rms_norm"` (single-launch SYCL `rmsnorm_adaln_rht256_quant`), `input_act="gelu_tanh"`, `residual + residual_scale`, and `int8_linear_rms_modulated`.
 
 #### Runtime Environment Switches (`KREA2_XPU_*`)
 

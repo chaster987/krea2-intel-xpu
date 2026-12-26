@@ -850,6 +850,32 @@ def fused_swiglu_convrot_rht_quant_int8(
 	return fused_convrot_rht_quant_int8(act, group_size=group_size, use_triton=use_triton, use_fp16_dot=use_fp16_dot)
 
 
+def fused_situ_convrot_rht_quant_int8(
+	hidden_2d: torch.Tensor,
+	gate_2d: torch.Tensor,
+	group_size: int = 256,
+	*,
+	use_triton: bool = True,
+	use_fp16_dot: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+	"""Fused MOSS-Image SiTU `(25*tanh(h/25)) * (4*tanh(g/4)*sigmoid(g))` + ConvRot RHT256 + INT8 quant."""
+	if hidden_2d.shape != gate_2d.shape:
+		raise ValueError(f"hidden and gate shapes must match: {hidden_2d.shape} vs {gate_2d.shape}")
+	_, k = hidden_2d.shape
+	if k % group_size != 0:
+		raise ValueError(f"K={k} must be divisible by group_size={group_size}")
+
+	if use_triton and hidden_2d.device.type == "xpu" and group_size == 256:
+		ext = load_sycl_ext()
+		if ext is not None and hasattr(ext, "situ_rht256_quant"):
+			return ext.situ_rht256_quant(hidden_2d, gate_2d)
+
+	hf = hidden_2d.to(torch.float32)
+	gf = gate_2d.to(torch.float32)
+	act = (25.0 * torch.tanh(hf * 0.04)) * ((4.0 * torch.tanh(gf * 0.25)) * torch.sigmoid(gf))
+	return fused_convrot_rht_quant_int8(act, group_size=group_size, use_triton=use_triton, use_fp16_dot=use_fp16_dot)
+
+
 def fused_rmsnorm_adaln_convrot_rht_quant_int8(
 	x_2d: torch.Tensor,
 	*,
@@ -1252,6 +1278,51 @@ def krea2_w8a8_swiglu_down_linear(
 	x_q, x_scale = fused_swiglu_convrot_rht_quant_int8(
 		g_2d,
 		u_2d,
+		group_size=convrot_groupsize,
+		use_triton=use_triton,
+		use_fp16_dot=use_fp16_dot,
+	)
+	out_2d = _hybrid_xpu_gemm_epilogue(
+		x_q,
+		qweight,
+		x_scale,
+		weight_scale,
+		bias,
+		out_dtype=target_dtype,
+		residual=residual,
+		residual_scale=residual_scale,
+		weight_cache=weight_cache,
+		prefer_tn_layout=prefer_tn_layout,
+		use_triton=use_triton,
+	)
+	return out_2d.reshape(*orig_shape[:-1], qweight.shape[0])
+
+
+def krea2_w8a8_situ_down_linear(
+	hidden: torch.Tensor,
+	gate: torch.Tensor,
+	qweight: torch.Tensor,
+	weight_scale: torch.Tensor,
+	bias: torch.Tensor | None = None,
+	*,
+	out_dtype: torch.dtype | None = None,
+	convrot_groupsize: int = 256,
+	residual: torch.Tensor | None = None,
+	residual_scale: torch.Tensor | None = None,
+	weight_cache: WeightTransposeCache | None = _DEFAULT_WEIGHT_CACHE,
+	prefer_tn_layout: bool = True,
+	use_triton: bool = True,
+	use_fp16_dot: bool = True,
+) -> torch.Tensor:
+	"""End-to-end fused MOSS-Image SiTU + ConvRot W8A8 Linear for `ffn_down` (`[hidden | gate]`)."""
+	target_dtype = out_dtype or hidden.dtype
+	orig_shape = hidden.shape
+	h_2d = hidden.reshape(-1, orig_shape[-1])
+	g_2d = gate.reshape(-1, orig_shape[-1])
+
+	x_q, x_scale = fused_situ_convrot_rht_quant_int8(
+		h_2d,
+		g_2d,
 		group_size=convrot_groupsize,
 		use_triton=use_triton,
 		use_fp16_dot=use_fp16_dot,

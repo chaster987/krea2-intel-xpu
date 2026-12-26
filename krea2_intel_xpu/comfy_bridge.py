@@ -42,13 +42,14 @@ from krea2_intel_xpu.triton_kernels import (
 	fused_quantize_int8_rowwise,
 	krea2_w8a8_convrot_linear,
 	krea2_w8a8_rms_modulated_linear,
+	krea2_w8a8_situ_down_linear,
 	krea2_w8a8_swiglu_down_linear,
 )
 
 logger = logging.getLogger("krea2_intel_xpu")
 
 BACKEND_NAME = "xpu_krea2"
-_SUPPORTED_INPUT_ACTS = frozenset({None, "none", "swiglu", "rms_norm", "gelu_tanh"})
+_SUPPORTED_INPUT_ACTS = frozenset({None, "none", "swiglu", "situ", "rms_norm", "gelu_tanh"})
 # Canonical Krea 2 12B DiT & Qwen3-VL-4B INT8 ConvRot dimensions for `KREA2_XPU_SCOPE=krea2`.
 _KREA2_SCOPE_DIMS = frozenset({1536, 2560, 6144, 9728, 16384})
 _KNOWN_INT8_LINEAR_KWARGS = frozenset({
@@ -130,7 +131,7 @@ def _matches_scope(
 		n, k = int(weight.shape[0]), int(weight.shape[1])
 		return (k % 256 == 0) and (k in _KREA2_SCOPE_DIMS or n in _KREA2_SCOPE_DIMS)
 	if x is not None and x.dim() >= 1:
-		k = int(x.shape[-1]) // (2 if input_act == "swiglu" else 1)
+		k = int(x.shape[-1]) // (2 if input_act in ("swiglu", "situ") else 1)
 		return (k % 256 == 0) and (k in _KREA2_SCOPE_DIMS)
 	return False
 
@@ -168,9 +169,9 @@ def _check_int8_linear_supported(kwargs: Mapping[str, Any]) -> tuple[bool, str, 
 	if isinstance(x, torch.Tensor) and isinstance(weight, torch.Tensor):
 		if x.numel() == 0 or weight.dim() != 2:
 			return False, "x", "empty input or non-2D weight"
-		k_eff = int(x.shape[-1]) // 2 if input_act == "swiglu" else int(x.shape[-1])
-		if input_act == "swiglu" and (int(x.shape[-1]) % 2 != 0):
-			return False, "x", "swiglu requires even inner dimension"
+		k_eff = int(x.shape[-1]) // 2 if input_act in ("swiglu", "situ") else int(x.shape[-1])
+		if input_act in ("swiglu", "situ") and (int(x.shape[-1]) % 2 != 0):
+			return False, "x", f"{input_act} requires even inner dimension"
 		if k_eff != int(weight.shape[-1]):
 			return False, "x", f"inner dim mismatch: {k_eff} vs {int(weight.shape[-1])}"
 		if convrot and (k_eff % groupsize != 0):
@@ -332,6 +333,30 @@ def _build_kitchen_backend_module() -> types.ModuleType:
 					)
 					return out_2d.reshape(*orig_shape[:-1], weight.shape[0])
 				x = F.silu(gate_2d).mul(up_2d).reshape(*orig_shape[:-1], gate_2d.shape[-1])
+
+			# Fused zero-copy strided MOSS-Image SiTU ([hidden | gate]) + ConvRot RHT256 + oneDNN s8->bf16!
+			elif input_act == "situ":
+				orig_shape = x.shape
+				x_2d = x.reshape(-1, orig_shape[-1])
+				hidden_2d, gate_2d = x_2d.chunk(2, dim=-1)
+				if convrot:
+					out_2d = krea2_w8a8_situ_down_linear(
+						hidden_2d,
+						gate_2d,
+						weight,
+						weight_scale,
+						bias,
+						out_dtype=out_dtype,
+						convrot_groupsize=convrot_groupsize,
+						residual=residual,
+						residual_scale=residual_scale,
+					)
+					return out_2d.reshape(*orig_shape[:-1], weight.shape[0])
+				hf = hidden_2d.to(torch.float32)
+				gf = gate_2d.to(torch.float32)
+				x = ((25.0 * torch.tanh(hf * 0.04)) * ((4.0 * torch.tanh(gf * 0.25)) * torch.sigmoid(gf))).to(x.dtype).reshape(
+					*orig_shape[:-1], hidden_2d.shape[-1]
+				)
 
 			# Fused single-launch RMSNorm + ConvRot RHT256 + oneDNN s8->bf16!
 			elif input_act == "rms_norm":

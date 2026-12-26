@@ -46,13 +46,13 @@ std::tuple<torch::Tensor, torch::Tensor> py_rht256_quant(torch::Tensor x) {
     return std::make_tuple(x_q, x_s);
 }
 
-template <bool IsSwiGLU>
-std::tuple<torch::Tensor, torch::Tensor> py_gated_rht256_quant_impl(torch::Tensor gate, torch::Tensor up) {
-    TORCH_CHECK(gate.dim() == 2 && gate.sizes() == up.sizes(), "gate and up must be matching 2D [M, K]");
-    TORCH_CHECK(gate.size(1) % 256 == 0, "K must be divisible by 256");
+template <krea2::GatedActKind ActKind>
+std::tuple<torch::Tensor, torch::Tensor> py_gated_rht256_quant_impl(torch::Tensor first, torch::Tensor second) {
+    TORCH_CHECK(first.dim() == 2 && first.sizes() == second.sizes(), "first and second must be matching 2D [M, K]");
+    TORCH_CHECK(first.size(1) % 256 == 0, "K must be divisible by 256");
     // Zero-copy on row-strided slices like gu[:, :H], gu[:, H:] where inner stride == 1!
-    auto gc = (gate.stride(1) == 1) ? gate : gate.contiguous();
-    auto uc_t = (up.scalar_type() == gc.scalar_type()) ? up : up.to(gc.scalar_type());
+    auto gc = (first.stride(1) == 1) ? first : first.contiguous();
+    auto uc_t = (second.scalar_type() == gc.scalar_type()) ? second : second.to(gc.scalar_type());
     auto uc = (uc_t.stride(1) == 1) ? uc_t : uc_t.contiguous();
     const int M = static_cast<int>(gc.size(0));
     const int K = static_cast<int>(gc.size(1));
@@ -63,13 +63,13 @@ std::tuple<torch::Tensor, torch::Tensor> py_gated_rht256_quant_impl(torch::Tenso
     sycl::queue& q = get_xpu_queue(gc);
 
     if (gc.scalar_type() == torch::kBFloat16) {
-        krea2::sycl_fused_gated_rht256_quant_t<krea2::bf16_raw_t, IsSwiGLU>(
+        krea2::sycl_fused_gated_rht256_quant_t<krea2::bf16_raw_t, ActKind>(
             q,
             reinterpret_cast<const krea2::bf16_raw_t*>(gc.data_ptr()),
             reinterpret_cast<const krea2::bf16_raw_t*>(uc.data_ptr()),
             x_q.data_ptr<int8_t>(), x_s.data_ptr<float>(), M, K, s_gm, s_um);
     } else if (gc.scalar_type() == torch::kFloat16) {
-        krea2::sycl_fused_gated_rht256_quant_t<sycl::half, IsSwiGLU>(
+        krea2::sycl_fused_gated_rht256_quant_t<sycl::half, ActKind>(
             q,
             reinterpret_cast<const sycl::half*>(gc.data_ptr()),
             reinterpret_cast<const sycl::half*>(uc.data_ptr()),
@@ -77,7 +77,7 @@ std::tuple<torch::Tensor, torch::Tensor> py_gated_rht256_quant_impl(torch::Tenso
     } else {
         auto gf = (gc.scalar_type() == torch::kFloat32 && gc.stride(1) == 1) ? gc : gc.to(torch::kFloat32).contiguous();
         auto uf = (uc.scalar_type() == torch::kFloat32 && uc.stride(1) == 1) ? uc : uc.to(torch::kFloat32).contiguous();
-        krea2::sycl_fused_gated_rht256_quant_t<float, IsSwiGLU>(
+        krea2::sycl_fused_gated_rht256_quant_t<float, ActKind>(
             q, gf.data_ptr<float>(), uf.data_ptr<float>(),
             x_q.data_ptr<int8_t>(), x_s.data_ptr<float>(), M, K, gf.stride(0), uf.stride(0));
     }
@@ -85,11 +85,15 @@ std::tuple<torch::Tensor, torch::Tensor> py_gated_rht256_quant_impl(torch::Tenso
 }
 
 std::tuple<torch::Tensor, torch::Tensor> py_swiglu_rht256_quant(torch::Tensor gate, torch::Tensor up) {
-    return py_gated_rht256_quant_impl<true>(gate, up);
+    return py_gated_rht256_quant_impl<krea2::GatedActKind::SwiGLU>(gate, up);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> py_sigmoid_gate_rht256_quant(torch::Tensor gate, torch::Tensor x) {
-    return py_gated_rht256_quant_impl<false>(gate, x);
+    return py_gated_rht256_quant_impl<krea2::GatedActKind::SigmoidGate>(gate, x);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> py_situ_rht256_quant(torch::Tensor hidden, torch::Tensor gate) {
+    return py_gated_rht256_quant_impl<krea2::GatedActKind::SiTU>(hidden, gate);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> py_sigmoid_gate_bhm_rht256_quant(torch::Tensor gate, torch::Tensor attn_bhm) {
@@ -378,6 +382,85 @@ torch::Tensor py_head_rmsnorm_transpose_bf16(
     return out;
 }
 
+torch::Tensor py_head_rmsnorm_halfrope_transpose_bf16(
+    torch::Tensor x,
+    torch::Tensor weight,
+    double eps,
+    c10::optional<torch::Tensor> rope_opt = c10::nullopt) {
+    TORCH_CHECK(x.is_xpu() && x.scalar_type() == torch::kBFloat16 && x.dim() == 4 && x.size(3) == 128,
+                "x must be 4D [B, M, H, 128] BF16 XPU tensor");
+    auto xc = (x.stride(3) == 1) ? x : x.contiguous();
+    const int64_t B = xc.size(0), M = xc.size(1), H = xc.size(2);
+    auto out = torch::empty({B, H, M, 128}, xc.options());
+    auto wf = weight.to(xc.device(), torch::kFloat32).reshape({128}).contiguous();
+    torch::Tensor rf;
+    const float* rp = nullptr;
+    if (rope_opt.has_value() && rope_opt->defined()) {
+        rf = rope_opt->to(xc.device(), torch::kFloat32).contiguous();
+        rp = rf.data_ptr<float>();
+    }
+    sycl::queue& q = get_xpu_queue(xc);
+    krea2::sycl_head_rmsnorm_halfrope_transpose_bf16(
+        q,
+        reinterpret_cast<const krea2::bf16_raw_t*>(xc.data_ptr()),
+        reinterpret_cast<krea2::bf16_raw_t*>(out.data_ptr()),
+        wf.data_ptr<float>(), rp, static_cast<float>(eps),
+        B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+    return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> py_head_rmsnorm_halfrope_quant_perblock_i8(
+    torch::Tensor x,
+    torch::Tensor weight,
+    double eps,
+    int64_t block_size,
+    bool smooth_k = false,
+    c10::optional<torch::Tensor> rope_opt = c10::nullopt) {
+    TORCH_CHECK(x.is_xpu() && x.scalar_type() == torch::kBFloat16 && x.dim() == 4 && x.size(3) == 128,
+                "x must be 4D [B, M, H, 128] BF16 XPU tensor");
+    TORCH_CHECK(block_size == 32 || block_size == 64, "block_size must be 32 or 64");
+    auto xc = (x.stride(3) == 1) ? x : x.contiguous();
+    const int64_t B = xc.size(0), M = xc.size(1), H = xc.size(2);
+    const int64_t num_blks = (M + block_size - 1) / block_size;
+    auto out_i8 = torch::empty({B, H, M, 128}, xc.options().dtype(torch::kInt8));
+    auto scales = torch::empty({B, H, num_blks}, xc.options().dtype(torch::kFloat32));
+    auto wf = weight.to(xc.device(), torch::kFloat32).reshape({128}).contiguous();
+    torch::Tensor rf;
+    const float* rp = nullptr;
+    if (rope_opt.has_value() && rope_opt->defined()) {
+        rf = rope_opt->to(xc.device(), torch::kFloat32).contiguous();
+        rp = rf.data_ptr<float>();
+    }
+    sycl::queue& q = get_xpu_queue(xc);
+    const auto* xp = reinterpret_cast<const krea2::bf16_raw_t*>(xc.data_ptr());
+    if (smooth_k) {
+        auto partials = torch::empty({B, H, 8, 128}, xc.options().dtype(torch::kFloat32));
+        krea2::sycl_head_rmsnorm_halfrope_kmean_partials_f32(
+            q, xp, partials.data_ptr<float>(), wf.data_ptr<float>(), rp,
+            static_cast<float>(eps), B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+        if (block_size == 32) {
+            krea2::sycl_head_rmsnorm_halfrope_quant_perblock_i8<32, true>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), wf.data_ptr<float>(), rp,
+                partials.data_ptr<float>(), static_cast<float>(eps), B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+        } else {
+            krea2::sycl_head_rmsnorm_halfrope_quant_perblock_i8<64, true>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), wf.data_ptr<float>(), rp,
+                partials.data_ptr<float>(), static_cast<float>(eps), B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+        }
+    } else {
+        if (block_size == 32) {
+            krea2::sycl_head_rmsnorm_halfrope_quant_perblock_i8<32, false>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), wf.data_ptr<float>(), rp,
+                nullptr, static_cast<float>(eps), B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+        } else {
+            krea2::sycl_head_rmsnorm_halfrope_quant_perblock_i8<64, false>(
+                q, xp, out_i8.data_ptr<int8_t>(), scales.data_ptr<float>(), wf.data_ptr<float>(), rp,
+                nullptr, static_cast<float>(eps), B, M, H, xc.stride(0), xc.stride(1), xc.stride(2));
+        }
+    }
+    return std::make_tuple(out_i8, scales);
+}
+
 torch::Tensor py_vae_rmsnorm_silu_nhwc_bf16(
     torch::Tensor x,
     torch::Tensor scale,
@@ -473,6 +556,8 @@ PYBIND11_MODULE(_krea2_xpu_sycl, m) {
     m.doc() = "Native SYCL 2020 + Intel oneDNN v3.11.2 (Xe3 ptl-h AOT) backend for Krea 2 W8A8 ConvRot";
     m.def("rht256_quant", &py_rht256_quant, "Fused SYCL 2020 Radix-4 RHT256 + dynamic INT8 quant (BF16/FP16/FP32)");
     m.def("swiglu_rht256_quant", &py_swiglu_rht256_quant, "Fused 1-pass SLM SYCL 2020 SwiGLU + Radix-4 RHT256 + INT8 quant");
+    m.def("situ_rht256_quant", &py_situ_rht256_quant,
+          "Fused 2KB-SLM SYCL 2020 MOSS-Image SiTU ([hidden|gate]) + Radix-4 RHT256 + INT8 quant");
     m.def("sigmoid_gate_rht256_quant", &py_sigmoid_gate_rht256_quant,
           "Fused 1-pass SLM SYCL 2020 Attention Gate (sigmoid(gate)*x) + Radix-4 RHT256 + INT8 quant");
     m.def("sigmoid_gate_bhm_rht256_quant", &py_sigmoid_gate_bhm_rht256_quant,
@@ -496,6 +581,13 @@ PYBIND11_MODULE(_krea2_xpu_sycl, m) {
     m.def("head_rmsnorm_transpose_bf16", &py_head_rmsnorm_transpose_bf16,
           py::arg("x"), py::arg("weight"), py::arg("eps"), py::arg("freqs") = c10::nullopt,
           "Zero-copy strided FP32-accurate BF16 per-head RMSNorm + optional 3-axis RoPE + [B,M,H,D]->[B,H,M,D] transpose");
+    m.def("head_rmsnorm_halfrope_transpose_bf16", &py_head_rmsnorm_halfrope_transpose_bf16,
+          py::arg("x"), py::arg("weight"), py::arg("eps"), py::arg("rope") = c10::nullopt,
+          "Zero-copy strided BF16 per-head RMSNorm + MOSS half-split RoPE + [B,M,H,128]->[B,H,M,128] transpose");
+    m.def("head_rmsnorm_halfrope_quant_perblock_i8", &py_head_rmsnorm_halfrope_quant_perblock_i8,
+          py::arg("x"), py::arg("weight"), py::arg("eps"), py::arg("block_size"),
+          py::arg("smooth_k") = false, py::arg("rope") = c10::nullopt,
+          "Fused strided QK-Norm + MOSS half-split RoPE + optional FP32 K-mean smooth + Per-Block INT8 quant");
     m.def("vae_rmsnorm_silu_nhwc_bf16", &py_vae_rmsnorm_silu_nhwc_bf16,
           py::arg("x"), py::arg("scale"), py::arg("norm"), py::arg("silu_lut") = c10::nullopt,
           "Bit-exact NHWC BF16 VAE RMSNorm + optional SiLU LUT (C in {96, 192, 384})");

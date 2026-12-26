@@ -730,7 +730,8 @@ def test_comfy_bridge_env_controls_scope_and_probe_no_duplicate_patch(monkeypatc
 
 	monkeypatch.setenv("KREA2_XPU_SCOPE", "all")
 	assert _check_int8_linear_supported({"x": x_small, "weight": w_small, "convrot": False})[0]
-	assert not _check_int8_linear_supported({"x": x_small, "weight": w_small, "input_act": "situ"})[0]
+	assert _check_int8_linear_supported({"x": torch.randn(4, 1024, dtype=torch.bfloat16), "weight": w_small, "input_act": "situ"})[0]
+	assert not _check_int8_linear_supported({"x": x_small, "weight": w_small, "input_act": "relu2_unknown"})[0]
 	assert not _check_int8_linear_supported({"x": x_small, "weight": w_small, "weight_tiled": True})[0]
 	assert not _check_int8_linear_supported({"x": x_small, "weight": w_small, "convrot": True, "convrot_groupsize": 128})[0]
 	assert not _check_rms_modulated_supported(
@@ -939,3 +940,63 @@ def test_v7_sycl_kernels_and_sage_attention_on_xpu() -> None:
 				ref_silu = F.silu(ref_plain)
 				assert torch.equal(norm_mod(xv, apply_silu=False), ref_plain), f"VAE RMSNorm mismatch C={c}"
 				assert torch.equal(norm_mod(xv, apply_silu=True), ref_silu), f"VAE RMSNorm+SiLU mismatch C={c}"
+
+	# 6. MOSS-Image SiTU + RHT256 (including +-1e4 extremes!) + ComfyUI input_act="situ" + Half-Split RoPE!
+	if hasattr(ext, "situ_rht256_quant") and hasattr(ext, "head_rmsnorm_halfrope_quant_perblock_i8"):
+		from krea2_intel_xpu.comfy_bridge import _build_kitchen_backend_module
+
+		hg = torch.randn(16, 16384, device=dev, dtype=torch.bfloat16) * 2.0
+		hg[0, 0] = 1e4
+		hg[0, 8192] = -1e4
+		hg[1, 8192] = 1e4
+		sq_i8, sq_s = ext.situ_rht256_quant(hg[:, :8192], hg[:, 8192:])
+		h_f, g_f = hg[:, :8192].float(), hg[:, 8192:].float()
+		ref_act = (25.0 * torch.tanh(h_f / 25.0)) * (4.0 * torch.tanh(g_f / 4.0) * torch.sigmoid(g_f))
+		ref_i8, ref_s = fused_convrot_rht_quant_int8(ref_act, group_size=256, use_triton=False)
+		assert torch.isfinite(sq_s).all()
+		torch.testing.assert_close(sq_s, ref_s, rtol=2e-3, atol=2e-3)
+		assert (sq_i8.to(torch.int16) - ref_i8.to(torch.int16)).abs().max().item() <= 1
+
+		# ComfyUI input_act="situ" end-to-end parity
+		mod = _build_kitchen_backend_module()
+		w_fp = torch.randn(256, 512, device=dev, dtype=torch.float32) * 0.05
+		qw_s, ws_s = quantize_int8_convrot_weight_ref(w_fp, group_size=256)
+		hg_s = torch.randn(1, 16, 1024, device=dev, dtype=torch.bfloat16) * 1.5
+		got_situ = mod.int8_linear(hg_s, qw_s, ws_s, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=256, input_act="situ")
+		hs_f, gs_f = hg_s.float().chunk(2, dim=-1)
+		ref_situ = w8a8_convrot_linear_ref(
+			(25.0 * torch.tanh(hs_f / 25.0)) * (4.0 * torch.tanh(gs_f / 4.0) * torch.sigmoid(gs_f)),
+			qw_s, ws_s, convrot_groupsize=256, out_dtype=torch.float32,
+		)
+		assert F.cosine_similarity(got_situ.float().flatten(), ref_situ.flatten(), dim=0).item() > 0.999
+
+		# MOSS-Image Half-Split RoPE (both BF16 and fused Per-Block INT8 + K-Smooth -> SageAttention!)
+		M_m = 537
+		qkv_m = torch.randn(1, M_m, 9216, device=dev, dtype=torch.bfloat16) * 0.4
+		qm4 = qkv_m[:, :, :3072].view(1, M_m, 24, 128)
+		km4 = qkv_m[:, :, 3072:6144].view(1, M_m, 24, 128)
+		vm4 = qkv_m[:, :, 6144:9216].view(1, M_m, 24, 128)
+		rope_m = torch.randn(1, M_m, 128, device=dev, dtype=torch.float32)
+		sin_m, cos_m = torch.sin(rope_m[..., :64]), torch.cos(rope_m[..., :64])
+		rope_cat = torch.cat([sin_m, cos_m], dim=-1).contiguous()
+		qw_n = torch.ones(128, device=dev, dtype=torch.float32) * 1.2
+		kw_n = torch.ones(128, device=dev, dtype=torch.float32) * 1.1
+
+		q_bf_sy = ext.head_rmsnorm_halfrope_transpose_bf16(qm4, qw_n, 1e-6, rope_cat)
+		q_rn = F.rms_norm(qm4.float(), (128,), weight=qw_n, eps=1e-6)
+		qa, qb = q_rn.chunk(2, dim=-1)
+		q_rot_ref = torch.cat([qa * cos_m.unsqueeze(-2) - qb * sin_m.unsqueeze(-2),
+		                       qb * cos_m.unsqueeze(-2) + qa * sin_m.unsqueeze(-2)], dim=-1).transpose(1, 2)
+		assert F.cosine_similarity(q_bf_sy.float().flatten(), q_rot_ref.flatten(), dim=0).item() > 0.9999
+
+		if is_sage_attn_enabled():
+			qi_m, qs_m = ext.head_rmsnorm_halfrope_quant_perblock_i8(qm4, qw_n, 1e-6, 64, False, rope_cat)
+			ki_m, ks_m = ext.head_rmsnorm_halfrope_quant_perblock_i8(km4, kw_n, 1e-6, 32, True, rope_cat)
+			vf_m = ext.transpose_bmd_bf16_to_bhm_fp16(vm4)
+			out_m = sage_attention_prequant_xpu(qi_m, ki_m, vf_m, qs_m, ks_m, out_dtype=torch.bfloat16)
+			k_rn = F.rms_norm(km4.float(), (128,), weight=kw_n, eps=1e-6)
+			ka, kb = k_rn.chunk(2, dim=-1)
+			k_rot_ref = torch.cat([ka * cos_m.unsqueeze(-2) - kb * sin_m.unsqueeze(-2),
+			                       kb * cos_m.unsqueeze(-2) + ka * sin_m.unsqueeze(-2)], dim=-1).transpose(1, 2)
+			ref_m = F.scaled_dot_product_attention(q_rot_ref.bfloat16(), k_rot_ref.bfloat16(), vm4.transpose(1, 2).contiguous())
+			assert F.cosine_similarity(out_m.float().flatten(), ref_m.float().flatten(), dim=0).item() > 0.999
