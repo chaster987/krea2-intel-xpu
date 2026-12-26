@@ -48,6 +48,7 @@ Measured end-to-end (`Qwen3-VL-4B INT8 ConvRot` → `Krea 2 12B INT8 ConvRot DiT
 | **Per-Block INT8 `SageAttention` + Fused SYCL QK-Norm/RoPE/K-Smooth (`M=6232`)** | `36.72 ms` (BF16 prep + oneDNN SDPA) | **`23.58 ms`** (`21.38 ms` attn, **44.0 TFLOPs**!) | **1.56×–1.85×** (`cos=0.999996`) |
 | **Zero-Copy 4D `sigmoid_gate_bhm_rht256_quant` (`[B,H,M,128]` direct)** | `4.32 ms` (transpose + gate + RHT) | **`2.13 ms`** (`-76 MB` peak VRAM!) | **2.03×** (`max_i8_diff = 0`) |
 | **`64×64` Bank-Conflict-Free SLM SYCL `transpose_2d_i8` (`6144×16384`)** | `7.69 ms` (`26.2 GB/s`, PyTorch XPU) | **`2.26 ms`** (**`89.0 GB/s`**) | **3.40×** (bit-exact `torch.equal`) |
+| **Bit-Exact SYCL NHWC BF16 `vae_rmsnorm_silu` (`1536×1024` VAE decode)** | `851.8 ms` (PyTorch XPU) | **`535.6 ms`** (`1204 ms` @ `2048×1536`) | **1.59×–1.62×** (bit-exact `torch.equal`) |
 | **oneDNN `s8->bf16` GEMMs + Cached `dnnl::stream` (`M=6232`)** | — | **`104–107 TOPS`** / `120 TOPS` peak | **87–89%** of Arc B390 INT8 ceiling |
 
 ### 3. Real Trained 13.49 GB Weights (`krea2_turbo_int8_convrot.safetensors`, 878/878 Tensors) + Real `qwen_image_vae.safetensors`

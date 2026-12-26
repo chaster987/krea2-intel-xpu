@@ -922,3 +922,20 @@ def test_v7_sycl_kernels_and_sage_attention_on_xpu() -> None:
 		got_mha = sage_attention_xpu(qm, km, vm, smooth_k=True)
 		cos_mha = F.cosine_similarity(got_mha.float().flatten(), ref_mha.float().flatten(), dim=0).item()
 		assert cos_mha > 0.999, f"Batched MHA sage_attention_xpu parity cos={cos_mha}"
+
+	# 5. Bit-exact SYCL NHWC BF16 VAE RMSNorm + SiLU LUT (C in {96, 192, 384})
+	if hasattr(ext, "vae_rmsnorm_silu_nhwc_bf16"):
+		from krea2_intel_xpu.vae_fast import _RMSNorm2d
+
+		with torch.no_grad():
+			for c in (96, 192, 384):
+				xv = torch.randn((1, 17, 23, c), device=dev, dtype=torch.bfloat16).permute(0, 3, 1, 2)
+				xv[:, :, 0, 0] = 0.0
+				xv[:, :, 1, 1] *= 1e-16
+				xv[:, :, 1, 2] *= 1e4
+				norm_mod = _RMSNorm2d(c).to(device=dev, dtype=torch.bfloat16)
+				norm_mod.gamma.copy_(torch.randn_like(norm_mod.gamma))
+				ref_plain = F.normalize(xv.float(), dim=1).to(torch.bfloat16) * (norm_mod.scale * norm_mod.gamma)
+				ref_silu = F.silu(ref_plain)
+				assert torch.equal(norm_mod(xv, apply_silu=False), ref_plain), f"VAE RMSNorm mismatch C={c}"
+				assert torch.equal(norm_mod(xv, apply_silu=True), ref_silu), f"VAE RMSNorm+SiLU mismatch C={c}"

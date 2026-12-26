@@ -378,6 +378,41 @@ torch::Tensor py_head_rmsnorm_transpose_bf16(
     return out;
 }
 
+torch::Tensor py_vae_rmsnorm_silu_nhwc_bf16(
+    torch::Tensor x,
+    torch::Tensor scale,
+    torch::Tensor norm,
+    c10::optional<torch::Tensor> silu_lut_opt = c10::nullopt) {
+    TORCH_CHECK(x.is_xpu() && x.scalar_type() == torch::kBFloat16 && x.dim() == 4,
+                "x must be 4D [B, C, H, W] BF16 XPU tensor");
+    TORCH_CHECK(x.is_contiguous(at::MemoryFormat::ChannelsLast), "x must be channels_last contiguous");
+    const int64_t C = x.size(1);
+    TORCH_CHECK(C == 96 || C == 192 || C == 384, "C must be 96, 192, or 384, got ", C);
+    const int64_t M = x.numel() / C;
+    auto sc = scale.to(x.device(), torch::kBFloat16).reshape({C}).contiguous();
+    auto nf = norm.to(x.device(), torch::kFloat32).contiguous();
+    TORCH_CHECK(nf.numel() == M, "norm numel mismatch: ", nf.numel(), " vs ", M);
+    auto out = torch::empty_like(x);
+    const krea2::bf16_raw_t* lut_p = nullptr;
+    torch::Tensor lut_c;
+    if (silu_lut_opt.has_value() && silu_lut_opt->defined()) {
+        TORCH_CHECK(silu_lut_opt->is_xpu() && silu_lut_opt->scalar_type() == torch::kBFloat16 &&
+                    silu_lut_opt->numel() == 65536, "silu_lut must be 65536-entry BF16 XPU tensor");
+        lut_c = silu_lut_opt->contiguous();
+        lut_p = reinterpret_cast<const krea2::bf16_raw_t*>(lut_c.data_ptr());
+    }
+    sycl::queue& q = get_xpu_queue(x);
+    krea2::sycl_vae_rmsnorm_silu_nhwc_bf16(
+        q,
+        reinterpret_cast<const krea2::bf16_raw_t*>(x.data_ptr()),
+        reinterpret_cast<const krea2::bf16_raw_t*>(sc.data_ptr()),
+        nf.data_ptr<float>(),
+        lut_p,
+        reinterpret_cast<krea2::bf16_raw_t*>(out.data_ptr()),
+        M, C);
+    return out;
+}
+
 torch::Tensor py_onednn_w8a8_gemm(
     torch::Tensor x_q,
     torch::Tensor w_mat,
@@ -461,6 +496,9 @@ PYBIND11_MODULE(_krea2_xpu_sycl, m) {
     m.def("head_rmsnorm_transpose_bf16", &py_head_rmsnorm_transpose_bf16,
           py::arg("x"), py::arg("weight"), py::arg("eps"), py::arg("freqs") = c10::nullopt,
           "Zero-copy strided FP32-accurate BF16 per-head RMSNorm + optional 3-axis RoPE + [B,M,H,D]->[B,H,M,D] transpose");
+    m.def("vae_rmsnorm_silu_nhwc_bf16", &py_vae_rmsnorm_silu_nhwc_bf16,
+          py::arg("x"), py::arg("scale"), py::arg("norm"), py::arg("silu_lut") = c10::nullopt,
+          "Bit-exact NHWC BF16 VAE RMSNorm + optional SiLU LUT (C in {96, 192, 384})");
     m.def("onednn_w8a8_gemm", &py_onednn_w8a8_gemm,
           "Cached Intel oneDNN v3.11.2 s8*s8->bf16/f32 GEMM with fused scale+bias+residual post-ops");
 }

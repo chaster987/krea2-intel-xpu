@@ -15,6 +15,7 @@
 //        - Zero intermediate INT32 DRAM tensor & async execution on PyTorch's active XPU SYCL queue.
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/math/imf_rounding_math.hpp>
 
 #ifdef KREA2_USE_ONEDNN
 #include <oneapi/dnnl/dnnl.hpp>
@@ -1180,6 +1181,61 @@ inline void sycl_head_rmsnorm_transpose_bf16(
                 }
             });
     });
+}
+
+// SYCL Kernel 1H: Bit-exact NHWC BF16 VAE RMSNorm + optional BF16 SiLU LUT (C in {96, 192, 384}).
+// Preserves both BF16 rounding points and exact fdiv_rn near rounding boundaries (1.59x faster 1536x1024 VAE decode!).
+template <int C>
+inline void sycl_vae_rmsnorm_silu_nhwc_bf16_t(
+    sycl::queue& q,
+    const bf16_raw_t* d_x,
+    const bf16_raw_t* d_scale,
+    const float* d_norm,
+    const bf16_raw_t* d_lut,
+    bf16_raw_t* d_out,
+    int64_t M) {
+    const size_t total = static_cast<size_t>(M) * static_cast<size_t>(C / 4);
+    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> ix) {
+        const size_t idx = ix[0];
+        const size_t j = idx * 4;
+        const float raw = d_norm[idx / static_cast<size_t>(C / 4)];
+        const float length = (raw < 1.e-12f) ? 1.e-12f : raw;
+        const float inv = sycl::native::recip(length);
+        const size_t c_off = j % static_cast<size_t>(C);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const float xf = load_as_f32(d_x, j + t);
+            const float approx = xf * inv;
+            const float quotient = sycl::fma(sycl::fma(-length, approx, xf), inv, approx);
+            const uint32_t low = sycl::bit_cast<uint32_t>(quotient) & 0xFFFFu;
+            const bool fence = (low >= 0x7FFCu && low <= 0x8004u);
+            const float q_exact = (fence || !sycl::isfinite(length) || (sycl::fabs(quotient) < 1e-35f && xf != 0.0f))
+                                      ? sycl::ext::intel::math::fdiv_rn(xf, length)
+                                      : quotient;
+            const bf16_raw_t val_bf = f32_to_bf16_rne(q_exact);
+            const float val_f = sycl::bit_cast<float>(static_cast<uint32_t>(val_bf.bits) << 16);
+            const bf16_raw_t scaled = f32_to_bf16_rne(val_f * load_as_f32(d_scale, c_off + t));
+            d_out[j + t] = (d_lut != nullptr) ? d_lut[scaled.bits] : scaled;
+        }
+    });
+}
+
+inline void sycl_vae_rmsnorm_silu_nhwc_bf16(
+    sycl::queue& q,
+    const bf16_raw_t* d_x,
+    const bf16_raw_t* d_scale,
+    const float* d_norm,
+    const bf16_raw_t* d_lut,
+    bf16_raw_t* d_out,
+    int64_t M,
+    int64_t C) {
+    if (C == 96) {
+        sycl_vae_rmsnorm_silu_nhwc_bf16_t<96>(q, d_x, d_scale, d_norm, d_lut, d_out, M);
+    } else if (C == 192) {
+        sycl_vae_rmsnorm_silu_nhwc_bf16_t<192>(q, d_x, d_scale, d_norm, d_lut, d_out, M);
+    } else if (C == 384) {
+        sycl_vae_rmsnorm_silu_nhwc_bf16_t<384>(q, d_x, d_scale, d_norm, d_lut, d_out, M);
+    }
 }
 
 // SYCL Kernel 2A: Portable fallback INT8 x INT8 -> INT32 GEMM + fused FP32 rescale + bias + residual epilogue.

@@ -13,6 +13,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from krea2_intel_xpu.sycl_ext import load_sycl_ext
+
+_BF16_SILU_LUTS: dict[str, torch.Tensor] = {}
+
+
+def _get_bf16_silu_lut(device: torch.device) -> torch.Tensor:
+	key = str(device)
+	lut = _BF16_SILU_LUTS.get(key)
+	if lut is None:
+		lut = F.silu(torch.arange(65536, dtype=torch.int32).short().view(torch.bfloat16).to(device))
+		_BF16_SILU_LUTS[key] = lut
+	return lut
+
 
 class _RMSNorm2d(nn.Module):
 	def __init__(self, dim: int) -> None:
@@ -20,16 +33,40 @@ class _RMSNorm2d(nn.Module):
 		self.scale = dim**0.5
 		self.register_buffer("gamma", torch.ones(1, dim, 1, 1))
 
-	def forward(self, x: torch.Tensor) -> torch.Tensor:
+	def forward(self, x: torch.Tensor, *, apply_silu: bool = False) -> torch.Tensor:
+		# Fast bit-exact SYCL NHWC BF16 RMSNorm (+ optional SiLU LUT) for Intel XPU!
+		if (
+			x.device.type == "xpu"
+			and x.dtype == torch.bfloat16
+			and x.dim() == 4
+			and x.shape[1] in (96, 192, 384)
+			and x.is_contiguous(memory_format=torch.channels_last)
+			and not torch.is_grad_enabled()
+		):
+			ext = load_sycl_ext()
+			if ext is not None and hasattr(ext, "vae_rmsnorm_silu_nhwc_bf16"):
+				b, _, h, w = x.shape
+				if x.numel() > 32 * 1024**2:
+					norm = torch.empty((b, 1, h, w), device=x.device, dtype=torch.float32)
+					for part, dst in zip(x.split(64, dim=2), norm.split(64, dim=2)):
+						dst.copy_(torch.linalg.vector_norm(part.float(), dim=1, keepdim=True))
+				else:
+					norm = torch.linalg.vector_norm(x.float(), dim=1, keepdim=True)
+				scale = (self.scale * self.gamma.to(x.dtype)).reshape(-1)
+				lut = _get_bf16_silu_lut(x.device) if apply_silu else None
+				return ext.vae_rmsnorm_silu_nhwc_bf16(x, scale, norm, lut)
+
 		# Channel-only normalization has no spatial dependencies. Bound temporary
 		# FP32 allocations so a full-size decode does not evict cached DiT layers.
 		if x.device.type == "xpu" and x.numel() > 32*1024**2 and not torch.is_grad_enabled():
 			out = torch.empty_like(x)
 			scale = self.scale * self.gamma.to(x.dtype)
 			for part, dest in zip(x.split(64, dim=2), out.split(64, dim=2)):
-				dest.copy_(F.normalize(part.float(), dim=1).to(x.dtype) * scale)
+				val = F.normalize(part.float(), dim=1).to(x.dtype) * scale
+				dest.copy_(F.silu(val) if apply_silu else val)
 			return out
-		return F.normalize(x.float(), dim=1).to(x.dtype) * (self.scale * self.gamma.to(x.dtype))
+		out = F.normalize(x.float(), dim=1).to(x.dtype) * (self.scale * self.gamma.to(x.dtype))
+		return F.silu(out) if apply_silu else out
 
 
 class _ResBlock2d(nn.Module):
@@ -42,8 +79,8 @@ class _ResBlock2d(nn.Module):
 		self.shortcut = nn.Conv2d(in_dim, out_dim, 1) if in_dim != out_dim else nn.Identity()
 
 	def forward(self, x: torch.Tensor) -> torch.Tensor:
-		h = self.c0(F.silu(self.n0(x)))
-		h = self.c1(F.silu(self.n1(h)))
+		h = self.c0(self.n0(x, apply_silu=True))
+		h = self.c1(self.n1(h, apply_silu=True))
 		return h + self.shortcut(x)
 
 
@@ -156,4 +193,4 @@ class QwenImageVAEDecoder2D(nn.Module):
 		x = self.conv1(x)
 		x = self.middle(x)
 		x = self.upsamples(x)
-		return self.head_conv(F.silu(self.head_norm(x)))
+		return self.head_conv(self.head_norm(x, apply_silu=True))
