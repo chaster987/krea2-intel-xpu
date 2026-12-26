@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "krea2-intel-xpu"
-version = "0.1.0"
-description = "Fused Intel XPU (Arc B390 Xe3 XMX / Triton-XPU / SYCL) W8A8 INT8 ConvRot operators for Krea 2 & ComfyUI"
+name = "xpu-fast-ops"
+version = "0.3.1"
+description = "Native SYCL 2020 + Intel oneDNN + Triton-XPU Fast Operators for Intel Arc XPU (Xe3/Xe2) — ComfyUI comfy-kitchen Backend, SageAttention & UMA DiT Engine"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -20,4 +20,4 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["krea2_intel_xpu*"]
+include = ["xpu_fast_ops*", "krea2_intel_xpu*"]

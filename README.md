@@ -1,6 +1,12 @@
-# krea2-intel-xpu
+# xpu-fast-ops
 
-**High-Performance W8A8 INT8 & ConvRot Acceleration Backend for Intel Arc XPU (Xe3 / Xe2) & NVIDIA CUDA — Standalone Krea 2 12B UMA Engine + Low-Coupling `comfy-kitchen` XPU Backend.**
+**Native SYCL 2020 + Intel oneDNN + Triton-XPU Fast Operators for Intel Arc XPU (`Xe3` / `Xe2`) — Low-Coupling ComfyUI / `comfy-kitchen` INT8 & ConvRot Compute Backend, Triton-XPU INT8 `SageAttention`, Bit-Exact SYCL VAE, and Standalone 32 GB UMA DiT Engine.**
+
+> *(Formerly `krea2-intel-xpu`; all `krea2_intel_xpu` Python imports and `KREA2_XPU_*` environment variables remain 100% backward-compatible, and GitHub automatically redirects the old URL.)*
+>
+> **Positioning**:
+> - **For ComfyUI & `comfy-kitchen` users**: A general, low-coupling Intel Arc XPU compute operator backend (`KREA2_XPU_SCOPE=all`) that coexists cleanly with `ComfyUI-OmniXPU` (`aimdo xpu` VRAM/offload manager) — folder name `xpu-fast-ops` naturally loads after `ComfyUI-OmniXPU` — accelerating INT8 / ConvRot DiT & VLM models (**Krea 2**, **MOSS-Image**, **Qwen3-VL / Qwen3.5**, etc.).
+> - **For standalone local DiT inference**: Zero-swap 32 GB UMA engine (`15.37 s` warm `1536×1024` 4-step Krea 2 12B on Intel Arc B390 iGPU, `PSNR 34.74 dB`).
 
 Built directly on top of the open-source ComfyUI / Intel XPU community ecosystem:
 - [Comfy-Org/ComfyUI](https://github.com/Comfy-Org/ComfyUI) (`comfy/quant_ops.py`, PR `#18636`)
